@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+
+# Generated dataset — reproducible with `python -m datagen generate --out data`
+data/
+data_*/
+
+# Vendored upstream Zammad stack: it carries its own git history (so git would stage
+# it as a gitlink, not as files), and its .env holds AUTOWIZARD_JSON — the sandbox
+# admin password. Our own additions to that stack live in sandbox/ instead.
+zammad-docker-compose

@@ -1,0 +1,12 @@
+{
+  "tickets_per_month": 4400,
+  "customers": 12000,
+  "misroute_rate": 0.24,
+  "emotional_rate": 0.10,
+  "ambiguous_rate": 0.10,
+  "corrupted_entity_rate": 0.12,
+  "draft_error_rate": 0.06,
+  "clf_accuracy": 0.88,
+  "ai_routing_accuracy": 0.93,
+  "accept_base_by_week": [0.35, 0.40, 0.44, 0.48, 0.50, 0.52]
+}

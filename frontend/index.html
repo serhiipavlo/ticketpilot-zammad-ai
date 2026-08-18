@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TicketPilot — тріаж і драфтинг</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">TP</div>
+      <div>
+        <div class="brand-name">TicketPilot</div>
+        <div class="brand-sub">synthetic demo</div>
+      </div>
+    </div>
+    <nav id="nav">
+      <a href="#/dashboard" data-route="dashboard">Панель метрик</a>
+      <a href="#/live" data-route="live">Живий потік <span class="live-dot"></span></a>
+      <a href="#/queue" data-route="queue">Черга звернень</a>
+      <a href="#/kb" data-route="kb">База знань</a>
+    </nav>
+    <div class="sidebar-foot">
+      <label class="sim-toggle" title="Показати приховану правду симуляції (_sim): голд-мітки, фактичні помилки чернеток, застарілі статті">
+        <input type="checkbox" id="simToggle"> режим&nbsp;<code>_sim</code>
+      </label>
+      <div class="foot-meta" id="footMeta"></div>
+    </div>
+  </aside>
+  <main id="main" class="main"></main>
+</div>
+<div id="tip" class="tip" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>

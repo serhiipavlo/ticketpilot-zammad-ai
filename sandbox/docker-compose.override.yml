@@ -1,0 +1,26 @@
+---
+# Local mail trap for the TicketPilot sandbox: Zammad sends SMTP to "mailpit:1025",
+# the caught mail is browsable at http://localhost:8025. Nothing leaves the machine.
+services:
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: ${RESTART:-always}
+    ports:
+      - "8025:8025"
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+
+  # Empty POP3 mailbox that Zammad polls as the "inbound" side of the email
+  # channel. Inject fake customer mail via SMTP on host port 2525 to simulate
+  # incoming email -> Zammad turns it into a ticket.
+  mailpit-inbox:
+    image: axllent/mailpit:latest
+    restart: ${RESTART:-always}
+    ports:
+      - "8026:8025"
+      - "2525:1025"
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+      MP_POP3_AUTH: "zammad:zammad"
