@@ -1,41 +1,45 @@
-# TicketPilot — генератор синтетичних даних
+# TicketPilot — synthetic data generator for support triage and drafting
 
-Генератор даних для системи тріажу і драфтингу в службі підтримки
-(бриф — у [docs/BRIEF.md](docs/BRIEF.md)).
-Створює **повний зріз світу** інтернет-магазину TechNova: клієнтів, замовлення, базу знань,
-звернення англійською мовою з еталонною розміткою, операційні логи «до» (baseline) та «після»
-(пілот з чернетками, діями операторів і прихованою правдою для аудитів).
+A data generator and working harness for an AI triage-and-drafting system in customer
+support (the project brief lives in [docs/BRIEF.md](docs/BRIEF.md)).
+It builds a **complete slice of a world** for the TechNova online store: customers,
+orders, a knowledge base, English-language tickets with gold annotations, and
+operational logs for both "before" (baseline) and "after" (a pilot with drafts,
+operator actions and hidden ground truth for audits).
 
-> Мова даних: за рішенням власника проєкту всі тікети — **тільки англійською**
-> (це також узгоджено з публічними датасетами з розділу 1.9 брифу — всі вони англійські).
-> Вимога брифу 1.6 про укр+рос у цій генерації свідомо не відтворюється; поле `language`
-> збережено в схемі (скрізь `"en"`), тож мовний шар можна повернути без зміни споживачів.
+> Data language: by the project owner's decision every ticket is **English only**
+> (this also matches the public datasets listed in brief section 1.9 — all English).
+> Brief requirement 1.6 about Ukrainian + Russian is deliberately not reproduced in
+> this generation; the `language` field is kept in the schema (always `"en"`), so the
+> language layer can be reintroduced without changing any consumer.
 
-Все — чистий Python 3.10+, без залежностей. Генерація повністю детермінована сідом.
+Everything is plain Python 3.10+ with no dependencies. Generation is fully
+deterministic given a seed.
 
-## Запуск одним кліком
+## One-click launch
 
-На робочому столі два ярлики (обидва ведуть у [scripts/start.ps1](scripts/start.ps1)):
+Two desktop shortcuts, both pointing at [scripts/start.ps1](scripts/start.ps1):
 
-| Ярлик | Що робить |
+| Shortcut | What it does |
 |---|---|
-| 🔵 **Запустити TicketPilot** | меню: демо-панель, Zammad, регенерація датасету, звіт, зупинка всього |
-| 🟠 **Тікет-система (Zammad)** | одразу піднімає Docker + Zammad + Mailpit і відкриває хелпдеск |
+| 🔵 **Run TicketPilot** | menu: demo dashboard, Zammad, dataset regeneration, report, stop everything |
+| 🟠 **Ticket system (Zammad)** | brings up Docker + Zammad + Mailpit and opens the helpdesk |
 
-Лаунчер сам робить рутину: генерує датасет, якщо його немає, стартує Docker Desktop і
-чекає на нього, не піднімає другий сервер на зайнятому порті, показує статус портів.
-Сервіси стартують в окремих підписаних вікнах — закрити вікно = зупинити сервіс.
+The launcher handles the chores: generates the dataset if it is missing, starts Docker
+Desktop and waits for it, refuses to start a second server on a busy port, and shows
+port status. Services start in separate labelled windows — closing a window stops that
+service.
 
-Перестворити ярлики (після переносу проєкту в іншу папку чи на іншу машину):
+Recreate the shortcuts (after moving the project to another folder or machine):
 
 ```bash
 powershell -File scripts/make_shortcut.ps1
 ```
 
-Іконки генеруються з нуля скриптом `scripts/make_icon.py` (без залежностей).
-Без меню, напряму: `powershell -File scripts\start.ps1 -Action all|panel|zammad|regen|report|stop|check`.
+Icons are generated from scratch by `scripts/make_icon.py` (no dependencies).
+Without the menu: `powershell -File scripts\start.ps1 -Action all|panel|zammad|regen|report|stop|check`.
 
-## Швидкий старт
+## Quick start
 
 ```bash
 python -m datagen generate --out data --seed 42
@@ -45,234 +49,244 @@ python -m datagen serve --data data --port 8765
 python -m unittest discover -s tests
 ```
 
-`report` перераховує метрики брифу по згенерованих файлах і звіряє їх з цілями
-(розділи 1.1 і 1.4): baseline AHT ≈ 26 хв (з них пошук ≈ 9 хв), FRT ≈ 4.5 год,
-мисрутинг ≈ 18%; на exp-гілці пілота AHT ≤ 19, прийнятих чернеток ≥ 55%,
-маршрутизація ≥ 94%, вартість ≤ 1.5% людської.
+`report` recomputes the brief's metrics over the generated files and checks them
+against the targets (sections 1.1 and 1.4): baseline AHT ≈ 26 min (of which ≈ 9 min is
+information lookup), FRT ≈ 4.5 h, misrouting ≈ 18%; on the pilot's exp arm AHT ≤ 19,
+accepted drafts ≥ 55%, routing ≥ 94%, cost ≤ 1.5% of the human alternative.
 
-## Фронтенд (демо-інтерфейс)
+## Frontend (demo UI)
 
-`python -m datagen serve` піднімає локальний демо-інтерфейс на
-[http://127.0.0.1:8765](http://127.0.0.1:8765) — без залежностей і збірки:
-stdlib-сервер ([server.py](datagen/server.py)) віддає JSON API поверх згенерованих
-файлів, а [frontend/](frontend/) — статичний SPA на ванільному JS.
+`python -m datagen serve` starts a local demo UI at
+[http://127.0.0.1:8765](http://127.0.0.1:8765) — no dependencies, no build step: a
+stdlib server ([server.py](datagen/server.py)) serves a JSON API over the generated
+files, and [frontend/](frontend/) is a static vanilla-JS SPA.
 
-Три екрани:
+Four screens:
 
-- **Панель метрик (FR-8)** — погляд керівника підтримки: KPI проти цілей брифу,
-  AHT за групами A/B, крива прийняття чернеток по тижнях, розподіл впевненості
-  класифікатора, причини відмов, anti-метрика, латентність p95, вартість проти
-  людської альтернативи, чекліст критеріїв приймання (1.7).
-- **Черга звернень** — робоче місце оператора: фільтри за фазою/категорією/статусом
-  AI, пошук; картка тікета показує повідомлення, клієнта з історією замовлень,
-  операційний лог, панель AI (класифікація і сутності з впевненостями), чернетку
-  з посиланнями на KB (FR-5), відмову з причиною (FR-6) та дію оператора з реальним
-  diff-ом правок (FR-7).
-- **База знань** — статті з датами оновлення (застарілі видно неозброєним оком).
+- **Metrics dashboard (FR-8)** — the support lead's view: KPIs against the brief's
+  targets, AHT by A/B group, the draft-acceptance curve by week, classifier confidence
+  distribution, refusal reasons, the anti-metric, p95 latency, cost versus the human
+  alternative, and the acceptance-criteria checklist (1.7).
+- **Live flow** — the real Zammad stream: what the add-on proposed versus what the
+  operator actually sent. See "Manual flow" below.
+- **Ticket queue** — the operator's workplace: filters by phase/category/AI status plus
+  search; the ticket card shows the message, the customer with order history, the
+  operational log, the AI panel (classification and entities with confidences), the
+  draft with KB citations (FR-5), a refusal with its reason (FR-6), and the operator's
+  action with a real diff of their edits (FR-7).
+- **Knowledge base** — articles with update dates (the stale ones are visible at a glance).
 
-Перемикач **`_sim`** у сайдбарі відкриває приховану правду симуляції: голд-мітки,
-підсвітку сутностей у тексті, фактичні помилки чернеток, ANTI-МЕТРИКУ і суперечливі
-статті KB. У реальній системі цього шару не існує — він для демо та розробки еval.
+The **`_sim`** toggle in the sidebar reveals the simulation's hidden truth: gold labels,
+entity highlighting in the text, factual errors in drafts, the ANTI-METRIC and
+contradictory KB articles. No such layer exists in a real system — it is there for the
+demo and for building evals.
 
-API: `/api/summary`, `/api/tickets?phase=&cat=&st=&q=&page=`, `/api/ticket/{id}`,
-`/api/kb`, `/api/kb/{id}`.
+API: `/api/summary`, `/api/live`, `/api/tickets?phase=&cat=&st=&q=&page=`,
+`/api/ticket/{id}`, `/api/kb`, `/api/kb/{id}`.
 
-## Пісочниця Zammad (справжній хелпдеск, «варіант B»)
+## Zammad sandbox (a real helpdesk, "option B")
 
-Поруч із синтетичним хелпдеском можна підняти справжній: офіційний стек Zammad +
-наш override з **Mailpit** (локальна поштова пастка — жоден лист не покидає машину;
-це важливо, бо адреси синтетичних клієнтів вигадані).
+Next to the synthetic helpdesk you can bring up a real one: the official Zammad stack
+plus our override with **Mailpit** (a local mail trap — no message ever leaves the
+machine, which matters because the synthetic customers' addresses are made up).
 
-Сам стек у репозиторій не входить — він має власну git-історію. Розгортання з нуля:
+The stack itself is not part of this repository — it carries its own git history.
+Setting it up from scratch:
 
 ```bash
 git clone https://github.com/zammad/zammad-docker-compose.git
 cp sandbox/docker-compose.override.yml zammad-docker-compose/
 cp zammad-docker-compose/.env.dist zammad-docker-compose/.env
-# додати AUTOWIZARD_JSON у .env — див. «Облікові дані пісочниці» нижче
+# add AUTOWIZARD_JSON to .env — see "Sandbox credentials" below
 cd zammad-docker-compose && docker compose up -d
 ```
 
-Наш [sandbox/docker-compose.override.yml](sandbox/docker-compose.override.yml) додає два
-контейнери Mailpit: один ловить вихідну пошту, другий грає роль вхідної скриньки, яку
-Zammad опитує по POP3. Разом вони дають замкнений поштовий цикл без виходу в інтернет.
+Our [sandbox/docker-compose.override.yml](sandbox/docker-compose.override.yml) adds two
+Mailpit containers: one catches outgoing mail, the other plays the inbound mailbox that
+Zammad polls over POP3. Together they close the mail loop without touching the internet.
 
-Після першого старту треба один раз налаштувати канали пошти:
+After the first start, configure the mail channels once:
 
 ```bash
 docker exec -i zammad-docker-compose-zammad-railsserver-1 \
   bundle exec rails runner - < scripts/zammad_mailpit_setup.rb
 ```
 
-| Що | Де |
+| What | Where |
 |---|---|
-| Zammad | http://localhost:8080 (логін і пароль — з `AUTOWIZARD_JSON`, див. нижче) |
-| Вихідна пошта (відповіді, нотифікації) | http://localhost:8025 |
-| Вхідна скринька каналу (порожня POP3) | http://localhost:8026 |
-| Інжекція «листів від клієнтів» | SMTP `localhost:2525` → Zammad перетворює на тікети |
+| Zammad | http://localhost:8080 (login and password come from `AUTOWIZARD_JSON`, see below) |
+| Outgoing mail (replies, notifications) | http://localhost:8025 |
+| The channel's inbound mailbox (empty POP3) | http://localhost:8026 |
+| Injecting "customer emails" | SMTP `localhost:2525` → Zammad turns them into tickets |
 
-### Облікові дані пісочниці
+### Sandbox credentials
 
-У репозиторії їх **немає** — і це навмисно. Єдине джерело правди — змінна
-`AUTOWIZARD_JSON` у `zammad-docker-compose/.env`: це base64 від JSON, з якого Zammad
-створює адміна при першому старті. Файл у `.gitignore`.
+They are **not** in this repository, on purpose. The single source of truth is the
+`AUTOWIZARD_JSON` variable in `zammad-docker-compose/.env`: base64 of the JSON that
+Zammad uses to create the admin on first boot. That file is gitignored.
 
-Подивитися, що там зараз:
+Inspect what is currently there:
 
 ```bash
 grep AUTOWIZARD_JSON zammad-docker-compose/.env | cut -d= -f2 | base64 -d
 ```
 
-Створити свій (розгортання з нуля) — закодуйте такий JSON у base64 і покладіть у `.env`:
+To create your own (fresh deployment), base64-encode this JSON and put it in `.env`:
 
 ```json
 {
   "TextModuleLocale": { "Locale": "en-us" },
   "Users": [{ "login": "admin@technova.test", "firstname": "TicketPilot",
               "lastname": "Admin", "email": "admin@technova.test",
-              "password": "<ваш пароль>", "roles": ["Admin", "Agent"] }],
+              "password": "<your password>", "roles": ["Admin", "Agent"] }],
   "Settings": [{ "name": "product_name", "value": "TechNova Support" }],
   "Organizations": [{ "name": "TechNova" }]
 }
 ```
 
-Лаунчер [start.ps1](scripts/start.ps1) читає пароль звідти сам, тож у меню нічого
-вводити не треба. Перевизначити можна змінними `TP_ZAMMAD_LOGIN` / `TP_ZAMMAD_PASS`.
-Python-скрипти приймають `--login` / `--password` явно.
+The launcher [start.ps1](scripts/start.ps1) reads the password from there itself, so the
+menu never asks for it. Override with the `TP_ZAMMAD_LOGIN` / `TP_ZAMMAD_PASS`
+environment variables. The Python scripts take `--login` / `--password` explicitly.
 
-Скрипти інтеграції (зародок майбутнього `ZammadAdapter`):
+Integration scripts (the seed of a future `ZammadAdapter`):
 
-- `scripts/zammad_seed.py` — створює групи L1-*, права агента і заливає синтетичні
-  тікети через REST API (клієнти автостворюються за email);
-- `scripts/zammad_push_drafts.py` — чіпляє результати AI з `drafts.jsonl` до тікетів
-  внутрішніми нотатками: чернетка з джерелами, відмова з причиною, route_human;
-- `scripts/zammad_mailpit_setup.rb` — конфігурує канали пошти на Mailpit
-  (запускається через `rails runner` у контейнері railsserver; ідемпотентний).
+- `scripts/zammad_seed.py` — creates the L1-* groups and agent permissions, then loads
+  synthetic tickets through the REST API (customers are auto-created by email);
+- `scripts/zammad_push_drafts.py` — attaches AI results from `drafts.jsonl` to tickets as
+  internal notes: a draft with sources, a refusal with its reason, or route_human;
+- `scripts/zammad_mailpit_setup.rb` — configures the mail channels against Mailpit (run
+  through `rails runner` inside the railsserver container; idempotent).
 
-## Наскрізний сценарій (e2e)
+## End-to-end scenario (e2e)
 
-Повний ланцюжок на живому стеку — пункт **4** у меню лаунчера, або:
-
-```bash
-python scripts/e2e_demo.py --login admin@technova.test --password '<пароль>'
-```
-
-Що відбувається (кожен крок друкується в консоль):
-
-1. «Клієнт» надсилає листа SMTP-ом у локальну пастку (`localhost:2525`).
-2. Zammad забирає пошту і створює тікет, клієнт створюється автоматично.
-3. **Надбудова** ([zammad_worker.py](scripts/zammad_worker.py)) бере всі нетріажовані
-   тікети, класифікує, витягує сутності, маршрутизує, ставить теги і кладе чернетку
-   внутрішньою нотаткою (FR-1…FR-6).
-4. Оператор редагує чернетку і відправляє відповідь.
-5. Лист лягає у скриньку клієнта (Mailpit `:8025`), `delivery_status: success`.
-6. Збирається зворотний звʼязок: чернетка порівнюється з відправленим текстом →
-   accepted / edited (з `edit_ratio`) / rejected (FR-7).
-7. Все пишеться у **власне сховище надбудови** — `data/live/*.jsonl` (той самий контракт,
-   що й у синтетичних `pilot/drafts.jsonl`), а не в дані замовника.
-
-## Ручний флоу: пройти цикл власними руками
-
-e2e-сценарій вище проганяє все автоматично. Щоб **самому побути оператором** і побачити,
-як система фіксує твої дії, є окремий набір: чистий стенд → кілька справжніх листів →
-твої відповіді в інтерфейсі Zammad → живий борд.
-
-Пункти **R / I / W** у меню лаунчера, або вручну:
+The full chain against the live stack — menu item **4** in the launcher, or:
 
 ```bash
-python scripts/demo_reset.py --login admin@technova.test --password '<пароль>' --yes
+python scripts/e2e_demo.py --login admin@technova.test --password '<password>'
 ```
 
-Видаляє **всі** тікети в Zammad, чистить обидві поштові скриньки і `data/live`.
-Датасет (`reference`, `pilot`, `baseline`) не чіпає. Без `--yes` — сухий прогін.
+What happens (every step is printed to the console):
+
+1. A "customer" sends an email over SMTP into the local trap (`localhost:2525`).
+2. Zammad fetches the mail and creates a ticket; the customer is created automatically.
+3. **The add-on** ([zammad_worker.py](scripts/zammad_worker.py)) takes every untriaged
+   ticket, classifies it, extracts entities, routes it, applies tags and posts the draft
+   as an internal note (FR-1…FR-6).
+4. The operator edits the draft and sends a reply.
+5. The message lands in the customer's mailbox (Mailpit `:8025`), `delivery_status: success`.
+6. Feedback is collected: the draft is compared against the sent text →
+   accepted / edited (with `edit_ratio`) / rejected (FR-7).
+7. Everything is written to **the add-on's own store** — `data/live/*.jsonl` (the same
+   contract as the synthetic `pilot/drafts.jsonl`), never into the customer's data.
+
+## Manual flow: walk the loop yourself
+
+The e2e scenario above runs everything automatically. To **be the operator yourself**
+and watch the system record your actions, there is a separate set of tools: a clean
+stand → a few real emails → your replies in the Zammad UI → a live board.
+
+Menu items **R / I / W** in the launcher, or by hand:
 
 ```bash
-python scripts/demo_inbox.py --login admin@technova.test --password '<пароль>'
+python scripts/demo_reset.py --login admin@technova.test --password '<password>' --yes
 ```
 
-Надсилає **чотири справжні листи** через SMTP `:2525`. Адреси й номери замовлень узяті
-з `data/reference`, інакше не спрацює резолюція сутностей. Сценарії підібрані так, щоб
-тріаж пішов чотирма різними гілками:
+Deletes **every** ticket in Zammad, empties both mailboxes and clears `data/live`. The
+generated dataset (`reference`, `pilot`, `baseline`) is left alone. Without `--yes` it
+is a dry run that only reports what it would remove.
 
-| Лист | Гілка | Навіщо |
+```bash
+python scripts/demo_inbox.py --login admin@technova.test --password '<password>'
+```
+
+Sends **four real emails** over SMTP `:2525`. The addresses and order numbers are taken
+from `data/reference` — otherwise entity resolution has nothing to resolve against. The
+scenarios are picked so that triage takes four different branches:
+
+| Email | Branch | Purpose |
 |---|---|---|
-| `Where is my order ORD-…` | `draft` | відправ чернетку **без змін** |
-| `Product return` | `draft` | **відредагуй** чернетку перед відправкою |
-| `Question about vacancies` | `refuse` | немає статті в KB (FR-6) |
-| `This is ridiculous!!!` | `route_human` | емоційне звернення, чернетки не буде |
+| `Where is my order ORD-…` | `draft` | send the draft **unchanged** |
+| `Product return` | `draft` | **edit** the draft before sending |
+| `Question about vacancies` | `refuse` | no KB article covers it (FR-6) |
+| `This is ridiculous!!!` | `route_human` | emotionally charged, no draft is generated |
 
 ```bash
 python scripts/zammad_worker.py --login admin@technova.test --password '…' --watch
 ```
 
-Нагляд: обидва проходи по колу кожні 5 секунд. Обидва ідемпотентні, тож повторні
-запуски нічого не дублюють. Залиш це вікно відкритим і працюй у Zammad — система
-підхопить твою відповідь сама.
+Watch mode: both passes on a loop every 5 seconds. Both are idempotent, so repeated
+runs never duplicate anything. Leave that window open and work in Zammad — the system
+picks up your reply on its own.
 
-**Що робити в Zammad** (http://localhost:8080):
+**What to do in Zammad** (http://localhost:8080):
 
-1. Відкрий тікет — внизу є внутрішня нотатка «AI draft — review before sending»
-   (жовта, клієнт її не бачить). Під текстом чернетки — метарядок: категорія,
-   впевненість, маршрут, версія моделі.
-2. Скопіюй текст чернетки **до розділювача `---`**, натисни відповідь типу **Email**,
-   встав і надішли. Щоб зафіксувалося `accepted` — не змінюй нічого.
-3. На другому тікеті встав і **зміни** текст перед відправкою — отримаєш `edited`
-   з відсотком правок і дифом.
+1. Open a ticket — at the bottom there is an internal note titled "AI draft — review
+   before sending" (highlighted, invisible to the customer). Below the draft text is a
+   meta line: category, confidence, route, model version.
+2. Copy the draft text **up to the `---` separator**, click **reply** under the
+   customer's message (that creates an Email article), paste and send. To record
+   `accepted`, change nothing.
+3. On the second ticket, paste and **edit** the text before sending — you get `edited`
+   with an edit percentage and a diff.
 
-**Де це видно** — вкладка **«Живий потік»** на демо-панелі (http://127.0.0.1:8765/#/live):
-лічильники «відправлено без змін / відредаговано», а по кліку на рядок — чернетка,
-відправлений текст і різниця між ними. Оновлюється сама кожні 3 секунди.
+**Where you see it** — the **Live flow** tab of the demo dashboard
+(http://127.0.0.1:8765/#/live): counters for "sent unchanged / edited", and clicking a
+row reveals the draft, the sent text and the difference between them. It refreshes
+itself every 3 seconds.
 
-**Потік листів**: вхідні від клієнтів — http://localhost:8026, вихідні до клієнтів —
-http://localhost:8025. Тобто видно обидва кінці: що прийшло і що реально пішло клієнту.
+**Mail flow**: inbound from customers at http://localhost:8026, outbound to customers at
+http://localhost:8025. Both ends are visible: what arrived and what actually went out.
 
-### Тріаж-движок
+### The triage engine
 
-[triage.py](scripts/triage.py) — baseline **без AI**: ключові слова для класифікації,
-регекси + довідник товарів для сутностей, рубрика брифу для пріоритету, KB-покриття для
-цитат, пороги для відмови. Це та планка, яку має перевершити LLM-версія:
+[triage.py](scripts/triage.py) is a baseline **with no AI**: keyword scoring for
+classification, regexes plus the product catalog for entities, the brief's rubric for
+priority, KB coverage for citations, and thresholds for refusal. It is the bar the LLM
+version has to clear:
 
 ```bash
 python scripts/triage.py --eval --data data --limit 500
 ```
 
-> ⚠️ **Числа цього baseline завищені.** Ключові слова писалися під ті самі шаблони,
-> якими генерується синтетика (~4 формулювання на підкатегорію), тож збіг майже
-> ідеальний. На реальному трафіку з живою мовою точність буде суттєво нижчою. Baseline
-> корисний як робочий каркас і як «підлога» для порівняння, а не як прогноз якості.
+> ⚠️ **This baseline's numbers are inflated.** The keywords were written against the
+> same templates the synthetic data is generated from (~4 phrasings per subcategory), so
+> the match is nearly perfect. On real traffic with natural language, accuracy will be
+> substantially lower. The baseline is useful as a working skeleton and as a floor for
+> comparison, not as a quality forecast.
 
-Порт до хелпдеска ізольований у класі `Helpdesk` ([zammad_worker.py](scripts/zammad_worker.py)):
-`open_tickets`, `articles`, `tags/add_tag`, `set_routing`, `post_note`, `send_reply`.
-Заміна Zammad на іншу систему = переписати цей клас, конвеєр і метрики не змінюються.
+The port to the helpdesk is isolated in the `Helpdesk` class
+([zammad_worker.py](scripts/zammad_worker.py)): `open_tickets`, `articles`,
+`tags/add_tag`, `set_routing`, `post_note`, `send_reply`. Swapping Zammad for another
+system means rewriting that class — the pipeline and the metrics stay untouched.
 
-## Що генерується
+## What gets generated
 
-| Файл | Зміст | Навіщо |
+| File | Contents | Purpose |
 |---|---|---|
-| `reference/customers.jsonl` | 6 000 клієнтів: мова, місто, сегмент (VIP ≈ 6%), контакти | контекст CRM, PII для тестів маскування |
-| `reference/orders.jsonl` | ~10 000 замовлень: товар, сума, перевізник, канал купівлі | резолвінг сутностей, історія клієнта |
-| `reference/products.jsonl` | каталог 25 товарів (вигадані бренди) | назви товарів у текстах |
-| `reference/operators.jsonl` | 12 операторів L1, групи, гілка пілоту (exp/ctrl/none) | A/B-аналіз |
-| `reference/kb_articles.jsonl` | 23 статті бази знань (див. нижче) | джерела для чернеток (FR-5), RAG-еval |
-| `baseline/tickets.jsonl` | 4 400 звернень за 2 міс. «до впровадження» | вхід для моделей |
-| `baseline/gold_labels.jsonl` | еталонна розмітка кожного тікета | еval FR-1..FR-4, FR-6 |
-| `baseline/ops_log.jsonl` | операційний лог: AHT, FRT, мисрутинг, CSAT | таблиця baseline з розділу 1.1 |
-| `pilot/tickets.jsonl` + `gold_labels.jsonl` | 3 080 звернень за 6 тижнів пілоту | те саме, період пілоту |
-| `pilot/drafts.jsonl` | вихід симульованої системи: класифікація, сутності, маршрут, чернетка/відмова, латентність, токени, вартість | демо панелі метрик (FR-8) |
-| `pilot/operator_actions.jsonl` | дії операторів: прийняв / відредагував (з diff) / відхилив | датасет зворотного звʼязку (FR-7) |
-| `pilot/ops_log.jsonl` | операційний лог пілоту по гілках exp/ctrl/none | перевірка критеріїв приймання (1.7) |
-| `manifest.json` | сід, повний конфіг, sha256 і кількість рядків кожного файла | відтворюваність |
+| `reference/customers.jsonl` | 6,000 customers: language, city, segment (VIP ≈ 6%), contacts | CRM context, PII for masking tests |
+| `reference/orders.jsonl` | ~10,000 orders: product, amount, carrier, purchase channel | entity resolution, customer history |
+| `reference/products.jsonl` | catalog of 25 products (invented brands) | product names inside ticket texts |
+| `reference/operators.jsonl` | 12 L1 operators, groups, pilot arm (exp/ctrl/none) | A/B analysis |
+| `reference/kb_articles.jsonl` | 23 knowledge-base articles (see below) | sources for drafts (FR-5), RAG eval |
+| `baseline/tickets.jsonl` | 4,400 tickets over 2 months "before rollout" | model input |
+| `baseline/gold_labels.jsonl` | gold annotation for every ticket | eval for FR-1..FR-4, FR-6 |
+| `baseline/ops_log.jsonl` | operational log: AHT, FRT, misrouting, CSAT | the baseline table from section 1.1 |
+| `pilot/tickets.jsonl` + `gold_labels.jsonl` | 3,080 tickets over the 6-week pilot | same, for the pilot window |
+| `pilot/drafts.jsonl` | the simulated system's output: classification, entities, route, draft/refusal, latency, tokens, cost | the metrics dashboard demo (FR-8) |
+| `pilot/operator_actions.jsonl` | operator actions: accepted / edited (with diff) / rejected | the feedback dataset (FR-7) |
+| `pilot/ops_log.jsonl` | pilot operational log split by exp/ctrl/none arm | checking the acceptance criteria (1.7) |
+| `manifest.json` | seed, full config, sha256 and row count for every file | reproducibility |
 
-## Схеми записів (ключові поля)
+## Record schemas (key fields)
 
-**Тікет** — тільки те, що видно системі на вході:
+**Ticket** — only what the system can see at input:
 ```json
 {"ticket_id": "TCK-20260615-00001", "created_at": "...", "channel": "email|chat|web_form",
  "language": "en", "customer_id": "C-01115", "subject": "…|null", "body": "…",
  "prior_ticket_ids": ["TCK-…"]}
 ```
 
-**Голд-розмітка** (окремим файлом, щоб тікети можна було подавати моделі «наосліп»):
+**Gold annotation** (a separate file, so tickets can be fed to a model blind):
 ```json
 {"category": "delivery", "subcategory": "where_is_order",
  "secondary_category": null, "ambiguous": false, "emotional": false, "vip": false,
@@ -284,126 +298,135 @@ python scripts/triage.py --eval --data data --limit 500
                "start": 27, "end": 36, "norm": "ORD-839400|null",
                "corrupted": true, "actual": "ORD-839400"}]}
 ```
-Спани сутностей — символьні, завжди збігаються з текстом (гарантується тестом).
-Типи: `order_id`, `product` (norm = SKU), `amount`, `incident_date` (norm = ISO),
-`purchase_channel` (norm = site/app/…), `email`, `phone`, `customer_ref`.
+Entity spans are character offsets and always line up with the text (guaranteed by a
+test). Types: `order_id`, `product` (norm = SKU), `amount`, `incident_date` (norm =
+ISO), `purchase_channel` (norm = site/app/…), `email`, `phone`, `customer_ref`.
 
-**Чернетка** (`drafts.jsonl`): `action` = draft / refuse / route_human; `predicted.*` —
-класифікація і маршрут із впевненостями; `citations` — посилання на KB (FR-5);
-`latency_ms`, `tokens_*`, `cost_usd` — для фінансової частини панелі.
-Поле **`_sim`** — прихована правда симуляції (чи була фактична помилка, чи мала бути
-відмова): у реальній системі його не існує, використовуйте лише для еval/аудиту.
+**Draft** (`drafts.jsonl`): `action` = draft / refuse / route_human; `predicted.*` is the
+classification and route with confidences; `citations` are KB references (FR-5);
+`latency_ms`, `tokens_*`, `cost_usd` feed the financial part of the dashboard.
+The **`_sim`** field holds the simulation's hidden truth (whether there was a factual
+error, whether it should have refused): no such field exists in a real system — use it
+only for eval and audit.
 
-**Дія оператора** (`operator_actions.jsonl`): `action` = accepted / edited / rejected,
-`edit_ratio` (частка змінених символів), `accepted_by_rule` (прийнято або правки < 20% —
-визначення метрики з розділу 1.4), `diff` (unified diff), `reject_reason`,
-`_sim.audit_flag` — **anti-метрика**: чернетка з фактичною помилкою, яку оператор
-не помітив і прийняв. Ручний аудит вибірки має знаходити саме ці рядки.
+**Operator action** (`operator_actions.jsonl`): `action` = accepted / edited / rejected,
+`edit_ratio` (share of changed characters), `accepted_by_rule` (accepted, or edits under
+20% — the metric definition from section 1.4), `diff` (unified diff), `reject_reason`,
+and `_sim.audit_flag` — the **anti-metric**: a draft carrying a factual error that the
+operator failed to notice and accepted. A manual sample audit should surface exactly
+these rows.
 
-## Модель генерації — що закладено навмисно
+## The generation model — what is deliberate
 
-- **Ланцюжки повторних звернень** (~8%): той самий клієнт, та сама проблема,
-  наступні тікети посилаються на попередні (`prior_ticket_ids`) і зляться сильніше.
-- **Двотемні звернення** (~7%): «і ще одне питання…» → `ambiguous: true`,
-  голд-дія — відмова з причиною `ambiguous_request` (FR-6).
-- **Емоційно заряджені** (~6.7%): капс і вигуки → `route_human` без чернетки
-  (out-of-scope брифу).
-- **Сигнали пріоритету**: погрози піти до конкурентів, згадки Держпродспоживслужби/суду,
-  повторність, VIP — з корельованими ймовірностями (затримки доставки злять частіше).
-- **Шум як у житті**: одруківки (у чаті більше), відсутній номер замовлення (~22% там,
-  де він доречний), **пошкоджені номери** (~6%: пропущена/переставлена цифра —
-  `corrupted: true`, справжній номер у `actual`), розпливчасті дати («минулого тижня»),
-  нічні тікети, тижнева сезонність.
-- **Мова**: всі тікети англійською; стиль різниться за каналом (email формальніший,
-  чат — короткий, з нижнім регістром і одруківками).
-- **Крива довіри операторів**: базова ймовірність прийняття росте з 0.45 (1-й тиждень)
-  до 0.63 (6-й) — видно адаптацію на дашборді.
-- **Помилки чернеток** (~3.5%): невірний факт / цитування застарілої статті / вигадана
-  обіцянка компенсації (guardrail-порушення з матриці вартості помилок). Оператор
-  ловить ~80%; решта — випадки для anti-метрики.
-- **Пілот покриває 4 групи з 5**: у L1-General один оператор поза експериментом, тому
-  категорія `other` (де більшість відмов `no_kb_article`/`missing_data_access`)
-  свідомо не потрапляє в exp-гілку — як у реальному обережному пілоті.
+- **Repeat-contact chains** (~8%): the same customer, the same problem; later tickets
+  reference the earlier ones (`prior_ticket_ids`) and get angrier.
+- **Two-topic messages** (~7%): "and one more question…" → `ambiguous: true`, with the
+  gold action being a refusal for `ambiguous_request` (FR-6).
+- **Emotionally charged** (~6.7%): caps and exclamation marks → `route_human` with no
+  draft (out of scope per the brief).
+- **Priority signals**: threats to switch to a competitor, mentions of the consumer
+  protection agency or court, repeat contact, VIP — with correlated probabilities
+  (delivery delays make people angry more often).
+- **Realistic noise**: typos (more of them in chat), missing order numbers (~22% where
+  one would be relevant), **corrupted numbers** (~6%: a dropped or transposed digit —
+  `corrupted: true`, the true value in `actual`), vague dates ("last week"), overnight
+  tickets, weekly seasonality.
+- **Language**: all tickets in English; style varies by channel (email is more formal,
+  chat is short, lowercase and typo-prone).
+- **Operator trust curve**: the base acceptance probability rises from 0.45 (week 1) to
+  0.63 (week 6) — the adaptation is visible on the dashboard.
+- **Draft errors** (~3.5%): a wrong fact, a citation of a stale article, or an invented
+  compensation promise (a guardrail violation from the cost-of-errors matrix). Operators
+  catch ~80%; the rest become anti-metric cases.
+- **The pilot covers 4 groups out of 5**: in L1-General one operator sits outside the
+  experiment, so the `other` category (where most refusals are `no_kb_article` /
+  `missing_data_access`) deliberately never reaches the exp arm — as in a real, cautious
+  pilot.
 
-## Рубрики розмітки (детерміновані правила)
+## Annotation rubrics (deterministic rules)
 
-**Пріоритет**: P1 — юридична загроза, або (відтік + VIP), або (повтор + відтік);
-P2 — будь-який одиночний сигнал або «гарячі» підкатегорії (пошкоджена посилка,
-подвійне списання, «доставлено, але не отримано», гарантійний випадок); P3 — решта.
+**Priority**: P1 — a legal threat, or (churn + VIP), or (repeat + churn); P2 — any
+single signal, or a "hot" subcategory (damaged package, double charge, "delivered but
+not received", warranty claim); P3 — everything else.
 
-**Очікувана дія**: емоційне → `route_human`; `partnership`/`vacancy` → refuse
-(`no_kb_article`); `loyalty_balance` → refuse (`missing_data_access` — бонусної системи
-немає в інтеграції); `unclear` і двотемні → refuse (`ambiguous_request`); інакше → draft.
-Асиметрія з розділу 1.5 дотримана: хибна відмова дешева, тому правила консервативні.
+**Expected action**: emotional → `route_human`; `partnership` / `vacancy` → refuse
+(`no_kb_article`); `loyalty_balance` → refuse (`missing_data_access` — the loyalty
+system is not part of the integration); `unclear` and two-topic → refuse
+(`ambiguous_request`); otherwise → draft. The asymmetry from section 1.5 is respected: a
+false refusal is cheap, so the rules are conservative.
 
-## База знань
+## Knowledge base
 
-Публічні датасети діалогів (Kaggle Twitter Support, MultiWOZ, Ubuntu Corpus) **не мають
-бази знань**, тому KB сконструйована вручну під цей домен — 23 статті англійською:
-процедури повернення/обміну, строки повернення коштів, доставка, гарантія, підписка,
-типові технічні збої. Числа консистентні між статтями, чернетками і текстами тікетів
-(14 днів на повернення, 5–7 business days на кошти, SwiftPost 1–3 дні тощо).
+The public dialogue datasets (Kaggle Twitter Support, MultiWOZ, Ubuntu Corpus) **have no
+knowledge base**, so the KB here was constructed by hand for this domain — 23 English
+articles: return and exchange procedures, refund timelines, delivery, warranty,
+subscriptions, common technical failures. The numbers are consistent across articles,
+drafts and ticket texts (14 days to return, 5–7 business days for a refund, SwiftPost
+1–3 days, and so on).
 
-**Навмисна пастка** (ризик 1.8 «база застаріла і суперечлива»): статті `KB-003`,
-`KB-009`, `KB-012` — застарілі, суперечать чинним `KB-002`, `KB-008`, `KB-011`, але
-мають `status: "active"`. Правда — лише в прихованому полі `_sim.outdated`. Симульована
-система інколи цитує саме їх (тип помилки `outdated_cite`). Це готовий тест-кейс для
-етапу «аудит бази знань до розробки».
+**A deliberate trap** (risk 1.8, "the knowledge base is stale and contradictory"):
+articles `KB-003`, `KB-009` and `KB-012` are outdated and contradict the current
+`KB-002`, `KB-008` and `KB-011`, yet they carry `status: "active"`. The truth lives only
+in the hidden `_sim.outdated` field. The simulated system sometimes cites exactly those
+(error type `outdated_cite`). This is a ready-made test case for the "audit the
+knowledge base before building anything" stage.
 
-## Конфігурація
+## Configuration
 
-Усі ручки — в `datagen/config.py` (`GenConfig`): обсяги, вікна фаз, частки мов/каналів/
-категорій, рівні шуму, якість симульованої системи (точність класифікації, повнота
-сутностей, частка помилок чернеток), економіка (ціни токенів, вартість людино-години).
-Перевизначення — JSON-файлом:
+Every knob lives in `datagen/config.py` (`GenConfig`): volumes, phase windows, language
+/ channel / category shares, noise levels, the simulated system's quality
+(classification accuracy, entity recall, draft error rate), and the economics (token
+prices, cost of a person-hour). Override with a JSON file:
 
 ```bash
 python -m datagen generate --out data_big --config configs/stress.json
 ```
 
-`configs/stress.json` (приклад у репозиторії) робить потік ×2 і гіршу базову якість.
-Часті параметри винесені у прапорці: `--seed`, `--tickets-per-month`, `--customers`,
-`--baseline-months`, `--pilot-weeks`.
+`configs/stress.json` (included as an example) doubles the volume and worsens baseline
+quality. Frequently used parameters are exposed as flags: `--seed`,
+`--tickets-per-month`, `--customers`, `--baseline-months`, `--pilot-weeks`.
 
-## Як використовувати для еval
+## How to use it for evals
 
-| Вимога | Датасет | Метрика |
+| Requirement | Dataset | Metric |
 |---|---|---|
-| FR-1 класифікація | `tickets` → порівняти з `gold.category/subcategory` | accuracy/F1, окремо по `ambiguous` |
-| FR-2 сутності | `gold.entities` зі спанами | span-F1; на `corrupted` очікується низька впевненість |
-| FR-3 пріоритет | `gold.priority`, `gold.signals` | recall по P1 (пропуск терміновості — дорога помилка) |
-| FR-4 маршрутизація | `gold.route_group` vs ваш маршрут | accuracy ≥ 94% |
-| FR-5 чернетки | `drafts.text` + `citations` проти KB | наявність посилань, факт-чекінг проти `FACTS` |
-| FR-6 відмови | `gold.expected_action == "refuse"` | precision/recall відмов по причинах |
-| FR-7 зворотний звʼязок | `operator_actions` | частка `accepted_by_rule` ≥ 55% |
-| Anti-метрика | `operator_actions._sim.audit_flag` | симуляція щомісячного аудиту 100 звернень |
-| PII-маскування | `entities` типів email/phone + підписи в листах | повнота маскування |
+| FR-1 classification | `tickets` → compare with `gold.category/subcategory` | accuracy/F1, reported separately for `ambiguous` |
+| FR-2 entities | `gold.entities` with spans | span F1; low confidence is expected on `corrupted` |
+| FR-3 priority | `gold.priority`, `gold.signals` | recall on P1 (a missed urgency is an expensive error) |
+| FR-4 routing | `gold.route_group` vs your route | accuracy ≥ 94% |
+| FR-5 drafts | `drafts.text` + `citations` against the KB | citations present, fact-check against `FACTS` |
+| FR-6 refusals | `gold.expected_action == "refuse"` | refusal precision/recall by reason |
+| FR-7 feedback | `operator_actions` | share of `accepted_by_rule` ≥ 55% |
+| Anti-metric | `operator_actions._sim.audit_flag` | simulates the monthly 100-ticket audit |
+| PII masking | `entities` of type email/phone plus email signatures | masking recall |
 
-## Обмеження (свідомі)
+## Limitations (deliberate)
 
-- Чат — одне повідомлення, а не тред; реальні чат-діалоги багатоходові.
-- CSAT згенеровано простою лінійною моделлю від затримок/мисрутингу — придатний для
-  дашбордів, не для причинного аналізу.
-- Мовна варіативність обмежена банками шаблонів (~4 варіанти на підкатегорію);
-  для навчання генеративних моделей цього мало, для еval пайплайна — достатньо.
-- `_sim.*` — «божественна правда», якої в продакшні не буває; не подавайте її моделі.
+- Chat is a single message, not a thread; real chat conversations are multi-turn.
+- CSAT is generated by a simple linear model of delays and misrouting — fine for
+  dashboards, not for causal analysis.
+- Language variety is bounded by the template banks (~4 variants per subcategory); too
+  little to train a generative model on, enough to evaluate a pipeline.
+- `_sim.*` is god's-eye truth that does not exist in production; never feed it to a model.
 
-## Структура коду
+## Code layout
 
 ```
 datagen/
-  config.py    — усі параметри генерації (GenConfig)
-  catalog.py   — таксономія категорій, товари, групи, покриття KB
-  textbank.py  — шаблони текстів (en): тіла, теми, сигнальні фрази, чернетки
-  entities.py  — рендеринг шаблонів зі спан-трекінгом і шумом
-  customers.py — клієнти, замовлення, оператори
-  kb.py        — 23 статті бази знань (3 навмисно застарілі)
-  tickets.py   — план → текст → голд-мітки (ланцюжки, шум, сигнали)
-  pilot.py     — симуляція системи (FR-1..6) і дій операторів (FR-7)
-  ops.py       — операційні логи baseline/pilot (AHT, FRT, CSAT, мисрутинг)
-  report.py    — валідаційний звіт проти цілей брифу
-  server.py    — демо-сервер: статика + JSON API (stdlib)
-  pipeline.py  — оркестрація; writers.py — JSONL + manifest
-frontend/      — демо-SPA: дашборд, черга, тікет, KB (ванільний JS, без збірки)
-tests/         — детермінізм, цілісність спанів, рубрики, розподіли
+  config.py    — all generation parameters (GenConfig)
+  catalog.py   — category taxonomy, products, groups, KB coverage
+  textbank.py  — text templates (en): bodies, subjects, signal phrases, drafts
+  entities.py  — template rendering with span tracking and noise
+  customers.py — customers, orders, operators
+  kb.py        — 23 knowledge-base articles (3 deliberately stale)
+  tickets.py   — plan → text → gold labels (chains, noise, signals)
+  pilot.py     — simulation of the system (FR-1..6) and operator actions (FR-7)
+  ops.py       — baseline/pilot operational logs (AHT, FRT, CSAT, misrouting)
+  report.py    — validation report against the brief's targets
+  server.py    — demo server: static files + JSON API (stdlib)
+  pipeline.py  — orchestration; writers.py — JSONL + manifest
+frontend/      — demo SPA: dashboard, live flow, queue, ticket, KB (vanilla JS, no build)
+sandbox/       — our Mailpit override for the upstream Zammad docker-compose stack
+scripts/       — triage engine, Zammad add-on, e2e and manual-flow tooling, launcher
+tests/         — determinism, span integrity, rubrics, distributions
 ```
