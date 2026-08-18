@@ -265,7 +265,10 @@ def triage(text, customer=None, orders_by_id=None, kb=None, repeat=False):
 
 
 # ---------------------------------------------------------------- offline eval
-def run_eval(data_dir, limit):
+def run_eval(data_dir, limit, fn=None, label=None):
+    """fn lets another engine (see triage_llm.py) be scored on the same gold labels."""
+    fn = fn or triage
+
     def load(p):
         with open(os.path.join(data_dir, p), "r", encoding="utf-8") as f:
             return [json.loads(l) for l in f if l.strip()]
@@ -282,9 +285,11 @@ def run_eval(data_dir, limit):
     for t in tickets:
         g = golds[t["ticket_id"]]
         text = ((t.get("subject") or "") + "\n" + t["body"]).strip()
-        r = triage(text, customers.get(t["customer_id"]), orders, kb,
-                   repeat=bool(t["prior_ticket_ids"]))
+        r = fn(text, customers.get(t["customer_id"]), orders, kb,
+               repeat=bool(t["prior_ticket_ids"]))
         n += 1
+        if label and n % 10 == 0:
+            print(f"  ...{n}/{len(tickets)}", end="\r", flush=True)
         p = r["predicted"]
         cat_ok += p["category"] == g["category"]
         sub_ok += p["subcategory"] == g["subcategory"]
@@ -303,7 +308,7 @@ def run_eval(data_dir, limit):
     prec = ent_tp / (ent_tp + ent_fp) if ent_tp + ent_fp else 0
     rec = ent_tp / (ent_tp + ent_fn) if ent_tp + ent_fn else 0
     f1 = 2 * prec * rec / (prec + rec) if prec + rec else 0
-    print(f"Baseline {MODEL_VERSION} на {n} тікетах (голд-мітки з {data_dir})")
+    print(f"Двигун {label or MODEL_VERSION} на {n} тікетах (голд-мітки з {data_dir})")
     print(f"  Категорія (FR-1)        {cat_ok / n:6.1%}")
     print(f"  Підкатегорія            {sub_ok / n:6.1%}")
     print(f"  Маршрут (FR-4)          {route_ok / n:6.1%}   ціль ≥ 94%")

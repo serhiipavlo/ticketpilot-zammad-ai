@@ -1,0 +1,41 @@
+---
+# Local LLM for the TicketPilot triage engine (scripts/triage_llm.py).
+#
+# Standalone on purpose: it is not part of the Zammad stack, because the add-on talks to
+# the model over HTTP from the host, not from inside a Zammad container. Keeping them
+# separate also means you can point TP_OLLAMA_HOST at an Ollama you already run.
+#
+#   docker compose -f sandbox/docker-compose.ollama.yml up -d
+#   docker exec -it ticketpilot-ollama ollama pull qwen3:14b
+#
+# The model is ~9 GB and wants a GPU with 12 GB+ of VRAM. On CPU it still answers, just
+# slowly (tens of seconds per ticket) — fine for a demo, useless for the brief's p95 ≤ 4 s.
+# For a smaller box use qwen3:8b or llama3.2:3b and set TP_LLM_MODEL accordingly.
+
+services:
+  ollama:
+    image: docker.io/ollama/ollama:latest
+    container_name: ticketpilot-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    # Comment the whole deploy block out if you have no NVIDIA GPU or no
+    # nvidia-container-toolkit installed — Ollama falls back to CPU on its own.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  ollama-data:
+    driver: local

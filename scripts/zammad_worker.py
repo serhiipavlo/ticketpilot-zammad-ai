@@ -26,8 +26,32 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from triage import MODEL_VERSION, triage            # noqa: E402
+import triage as rules_engine                       # noqa: E402
 from zammad_seed import Api, load_jsonl             # noqa: E402
+
+# Which engine does the triage. Set once in main(); pass_triage only knows the contract,
+# which is the point — swapping the engine changes nothing downstream.
+ENGINE = rules_engine.triage
+MODEL_VERSION = rules_engine.MODEL_VERSION
+
+
+def use_engine(name, host=None, model=None):
+    """'rules' or 'llm'. Returns the human-readable version string."""
+    global ENGINE, MODEL_VERSION
+    if name == "rules":
+        ENGINE, MODEL_VERSION = rules_engine.triage, rules_engine.MODEL_VERSION
+        return MODEL_VERSION
+    import triage_llm                                # noqa: E402  (optional dependency)
+    llm = triage_llm.Llm(host or triage_llm.HOST, model or triage_llm.MODEL)
+    ok, names = llm.ping()
+    if not ok:
+        raise SystemExit(f"Модель {llm.model} недоступна на {llm.host}. "
+                         f"Наявні: {', '.join(names) or '—'}")
+    # a fresh client per ticket, so latency and tokens are per-ticket, not cumulative
+    ENGINE = lambda *a, **kw: triage_llm.triage(          # noqa: E731
+        *a, llm=triage_llm.Llm(llm.host, llm.model), **kw)
+    MODEL_VERSION = triage_llm.MODEL_VERSION
+    return MODEL_VERSION
 
 TRIAGED_TAG = "tp:triaged"
 DRAFT_SUBJECT = "AI draft — review before sending"
@@ -158,7 +182,7 @@ def pass_triage(hd, data_dir, verbose=True):
         if not cust:
             cust = {"first_name": cust_rec.get("firstname") or "there",
                     "segment": "regular"}
-        r = triage(text, cust, orders, kb, repeat=False)
+        r = ENGINE(text, cust, orders, kb, repeat=False)
 
         p = r["predicted"]
         hd.set_routing(t["id"], p["route_group"], p["priority"])
@@ -273,12 +297,19 @@ def main():
     ap.add_argument("--data", default="data")
     ap.add_argument("--pass", dest="phase", default="both",
                     choices=["triage", "feedback", "both"])
+    ap.add_argument("--engine", default="rules", choices=["rules", "llm"],
+                    help="rules = triage.py (без моделі), llm = triage_llm.py (Ollama)")
+    ap.add_argument("--model", help="назва моделі для --engine llm")
+    ap.add_argument("--llm-host", dest="llm_host", help="адреса Ollama")
     ap.add_argument("--watch", action="store_true",
                     help="не виходити, а опитувати Zammad по колу")
     ap.add_argument("--every", type=int, default=5, help="інтервал нагляду, секунд")
     args = ap.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    version = use_engine(args.engine, args.llm_host, args.model)
+    print(f"Двигун: {version}\n")
 
     hd = Helpdesk(Api(args.url, args.login, args.password))
     if args.watch:

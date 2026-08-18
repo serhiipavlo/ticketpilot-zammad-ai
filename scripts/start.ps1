@@ -3,7 +3,7 @@
 #   .\start.ps1 -Action all  -> panel + Zammad, no menu
 
 param([ValidateSet("", "panel", "all", "zammad", "e2e", "baseline", "regen", "report",
-                   "stop", "check", "reset", "inbox", "watch")]
+                   "stop", "check", "reset", "inbox", "watch", "llm", "llmeval")]
       [string]$Action = "",
       [switch]$KeepOpen)
 
@@ -213,6 +213,26 @@ function Invoke-Inbox {
     Say "`n  Чернетки в Zammad. Борд: $PanelUrl/#/live" "Green"
 }
 
+function Invoke-LlmEval {
+    Push-Location $Root
+    try {
+        $env:PYTHONIOENCODING = "utf-8"
+        python scripts/triage_llm.py --eval --data data --limit 60
+    } finally { Pop-Location }
+}
+
+function Invoke-LlmTriage {
+    if (-not (Test-Creds)) { return }
+    if (-not (Test-Port 8080)) { Say "Zammad не запущено." "Yellow"; return }
+    Say "Тріаж локальною моделлю (перший тікет довший — модель вантажиться у VRAM)..." "Cyan"
+    Push-Location $Root
+    try {
+        $env:PYTHONIOENCODING = "utf-8"
+        python scripts/zammad_worker.py --login $ZamLogin --password $ZamPass `
+            --engine llm --pass triage
+    } finally { Pop-Location }
+}
+
 function Invoke-Watch {
     if (-not (Test-Creds)) { return }
     if (-not (Test-Port 8080)) { Say "Zammad не запущено." "Yellow"; return }
@@ -248,6 +268,9 @@ function Show-Menu {
         Say "   R  Очистити стенд (видалити всі тікети і пошту)"
         Say "   I  Надіслати 4 демо-листи і зробити тріаж"
         Say "   W  Увімкнути нагляд (реагує на твої відповіді)"
+        Say "  -- локальна LLM ------------------------------" "DarkGray"
+        Say "   N  Тріаж локальною моделлю (Ollama)"
+        Say "   L  Точність LLM-двигуна проти голд-міток"
         Say "   Q  Вихід"
         Show-Status
         $choice = Read-Host "`n  Вибір"
@@ -263,6 +286,8 @@ function Show-Menu {
             "R" { Invoke-Reset }
             "I" { Invoke-Inbox }
             "W" { Invoke-Watch }
+            "N" { Invoke-LlmTriage }
+            "L" { Invoke-LlmEval }
             "Q" { return }
             ""  { }
             default { Say "  Немає такого пункту" "Yellow" }
@@ -284,6 +309,8 @@ try {
         "reset"  { Invoke-Reset }
         "inbox"  { Invoke-Inbox }
         "watch"  { Invoke-Watch }
+        "llm"     { Invoke-LlmTriage }
+        "llmeval" { Invoke-LlmEval }
         default  { Show-Menu }
     }
 } catch {

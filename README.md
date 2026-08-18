@@ -254,6 +254,74 @@ python scripts/triage.py --eval --data data --limit 500
 > substantially lower. The baseline is useful as a working skeleton and as a floor for
 > comparison, not as a quality forecast.
 
+### The LLM engine (local, no cloud)
+
+[triage_llm.py](scripts/triage_llm.py) implements the exact same contract on top of a
+local model served by Ollama. Stdlib HTTP only, no SDK, nothing leaves the machine.
+
+```bash
+docker compose -f sandbox/docker-compose.ollama.yml up -d
+docker exec -it ticketpilot-ollama ollama pull qwen3:14b
+
+python scripts/triage_llm.py --text "Where is my order ORD-557214?"
+python scripts/triage_llm.py --eval --data data --limit 60
+python scripts/zammad_worker.py --login … --password … --engine llm --pass triage
+```
+
+Already running an Ollama? Point at it instead: `TP_OLLAMA_HOST`, `TP_LLM_MODEL`,
+`TP_LLM_TIMEOUT`. On a smaller machine use `qwen3:8b` or `llama3.2:3b`.
+
+**Who decides what.** This is the part worth copying into a real project:
+
+| Step | Owner | Why |
+|---|---|---|
+| FR-1 classification | model | reading intent from free text is what a model is for |
+| FR-5 draft wording | model | phrasing is the other thing it is for |
+| FR-2 entities | code | an order number is a regex plus a lookup; a model would invent plausible ones |
+| FR-3 priority | code | it is policy from the brief's rubric, not a prediction |
+| FR-4 routing | code | a lookup table over the category |
+| FR-6 refusal | code | you must be able to say *why* it refused, and change the rule without re-prompting |
+
+**Grounding.** The model never chooses its own sources. Retrieval hands it one KB article
+and it may use only the facts in that article; the `Sources:` line is appended by code, so
+a citation cannot be invented. The model writes the body of the letter, nothing else.
+
+**Guardrails on the output** ([check_guardrails](scripts/triage_llm.py:176)) — because a
+grounded prompt is a request, not a guarantee:
+
+- an invented promise (discount, voucher, credit, compensation, waived fee) kills the
+  draft entirely → `guardrail_promise`. In the cost matrix (1.5) this is the *critical*
+  row: it creates a legal obligation.
+- a time window that appears in neither the article nor the reference facts →
+  `guardrail_unsupported_number`.
+- an empty or stub generation → `generation_failed`.
+
+Tested offline in [tests/test_llm_guardrails.py](tests/test_llm_guardrails.py); no model
+needs to be running for those tests to protect you.
+
+**Degradation** (brief 1.6). Any transport error, timeout or malformed answer falls back
+to the rules engine, and `model_version` records that it happened. Support keeps working
+when the model is down.
+
+**Measured on the same 60 tickets** (RTX 5060 Ti, qwen3:14b, warm):
+
+| | rules | qwen3:14b |
+|---|---|---|
+| Category (FR-1) | 95.0% | 95.0% |
+| Subcategory | **95.0%** | 93.3% |
+| Routing (FR-4) | 95.0% | 95.0% |
+| draft/refuse decision | 100% | 100% |
+| Latency per ticket | ~1 ms | ~1–3.5 s |
+
+The rules engine wins, and that is not a surprise — see the warning above: its keywords
+were written against the very templates this data is generated from. The honest reading
+is that **this benchmark cannot tell you which engine is better**, only that the LLM path
+works end to end and costs three orders of magnitude more latency. Deciding between them
+needs real traffic, where the keyword advantage disappears.
+
+That is exactly why the baseline exists. Without it, 93.3% would have looked like a
+success.
+
 The port to the helpdesk is isolated in the `Helpdesk` class
 ([zammad_worker.py](scripts/zammad_worker.py)): `open_tickets`, `articles`,
 `tags/add_tag`, `set_routing`, `post_note`, `send_reply`. Swapping Zammad for another
@@ -426,7 +494,12 @@ datagen/
   server.py    — demo server: static files + JSON API (stdlib)
   pipeline.py  — orchestration; writers.py — JSONL + manifest
 frontend/      — demo SPA: dashboard, live flow, queue, ticket, KB (vanilla JS, no build)
-sandbox/       — our Mailpit override for the upstream Zammad docker-compose stack
-scripts/       — triage engine, Zammad add-on, e2e and manual-flow tooling, launcher
+sandbox/       — Mailpit override for the upstream Zammad stack, plus a local Ollama
+scripts/
+  triage.py      — rules engine (FR-1..FR-6), the baseline to beat
+  triage_llm.py  — same contract on a local LLM; model reads and writes, code decides
+  zammad_worker.py — the add-on: triage pass + operator-feedback pass, --engine rules|llm
+  demo_reset.py / demo_inbox.py — clean stand and four seeded customer emails
+  e2e_demo.py    — the whole chain in one run; start.ps1 — launcher menu
 tests/         — determinism, span integrity, rubrics, distributions
 ```
