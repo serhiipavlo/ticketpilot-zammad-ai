@@ -303,6 +303,48 @@ bug in the implementation; it is a property of shadow comparison that exists in 
 production system that does it. The report prints an explicit warning below 10 tickets with
 feedback, but it cannot detect this confound on its own.
 
+### The anti-metric, measured on live data
+
+Brief section 1.4 names the most dangerous failure mode in the system, and it is not a
+wrong answer — it is a draft carrying a factual error that the operator did **not** catch
+and sent anyway. Every other metric rewards that case: `accepted, 0% edits` is the best
+score the feedback loop can produce, and it is exactly what this failure looks like from
+the outside. The simulator has modelled it since day one (`_sim.audit_flag`); this
+measures it on real operator behaviour.
+
+```bash
+python scripts/eval_antimetric.py
+```
+
+**What it can and cannot see.** "Factual error" is not decidable from data. What is
+decidable is a subset: a draft that was accepted while grounded on an article the
+knowledge base itself knows is stale. So this reports **stale-source acceptance — a lower
+bound**, and says so in its own output rather than claiming to be the whole anti-metric. A
+draft can be wrong while citing a perfectly current article; only a human or a judge model
+finds that one. Naming the lower bound after the full metric would be precisely the
+mistake this project keeps warning about.
+
+Two counting rules carry the meaning, both covered by tests:
+
+- **A refusal is never flagged.** Even if retrieval touched a stale article, the operator
+  saw no text and could not be misled. Counting those would inflate the metric with
+  consequence-free events.
+- **Edits over 20% count as "the operator caught it"** and are reported in their own
+  column. Same stale source, but a human rewrote the answer — that is the system
+  *working*, and the metric must not punish the case where the last line of defence held.
+
+Reading the hidden `_sim.outdated` field is legitimate here and nowhere else: an audit
+tool is allowed to know ground truth, which is what makes it an audit. Production code
+never looks, which is exactly why real retrieval surfaces stale articles at all.
+
+**On the first live run it found one**, on a ticket whose draft had been sent verbatim —
+grounded on KB-003, which contradicts the current KB-002 while both sit at
+`status: "active"`. Formally that is 50% of accepted drafts, which is nonsense on a sample
+of two, and the script says so loudly. The percentage is not the output. **The list of
+rows to audit is the output** — the point is not to replace the brief's manual audit of
+~100 tickets a month, but to make it cheap: the auditor reads the handful of tickets where
+the prior probability of a problem is high, instead of a random hundred.
+
 ### Engine alternation: making the counterfactual honest
 
 The confound above has a fix: alternate which engine is primary. Then each engine has
@@ -645,6 +687,7 @@ scripts/
   retriever.py / kb_index.py — embedding retrieval over the KB, local or Qdrant
   eval_retrieval.py — scores retrieval on its own: recall@k, MRR, stale-article rate
   eval_shadow.py — primary vs shadow engine: agreement and the operator counterfactual
+  eval_antimetric.py — accepted drafts grounded on stale sources (brief 1.4)
   zammad_worker.py — the add-on: triage, operator-feedback and shadow passes
   demo_reset.py / demo_inbox.py — clean stand and four seeded customer emails
   e2e_demo.py    — the whole chain in one run; start.ps1 — launcher menu
