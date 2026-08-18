@@ -566,8 +566,16 @@ def watch(hd, data_dir, phase, every, shadow=None, engine_pool=None, primary_arm
 
     All passes are idempotent (tag check / already-seen check), so re-running them
     every few seconds costs nothing and never double-writes.
+
+    Every line below flushes explicitly. A watcher is normally left running for hours
+    with its output piped to a log or a pane, and Python block-buffers stdout when it is
+    not attached to a terminal -- so the "new operator action" line someone is sitting
+    and waiting for can stay in the buffer long after the event. A working watcher that
+    prints nothing is indistinguishable from a hung one, which is the failure mode this
+    avoids. Run interactively it makes no difference; that is exactly why it is easy to
+    miss.
     """
-    print(f"Нагляд за {hd.api.base}: кожні {every} с, фази: {phase}. Ctrl+C — зупинити.\n")
+    print(f"Нагляд за {hd.api.base}: кожні {every} с, фази: {phase}. Ctrl+C — зупинити.\n", flush=True)
     try:
         while True:
             t, f, s = run_once(hd, data_dir, phase, shadow=shadow, verbose=False,
@@ -575,11 +583,11 @@ def watch(hd, data_dir, phase, every, shadow=None, engine_pool=None, primary_arm
             if t or f or s:
                 stamp = now_iso()[11:19]
                 if t:
-                    print(f"  [{stamp}] нових чернеток: {t}")
+                    print(f"  [{stamp}] нових чернеток: {t}", flush=True)
                 if f:
-                    print(f"  [{stamp}] нових дій оператора: {f}")
+                    print(f"  [{stamp}] нових дій оператора: {f}", flush=True)
                 if s:
-                    print(f"  [{stamp}] нових тіньових прогонів: {s}")
+                    print(f"  [{stamp}] нових тіньових прогонів: {s}", flush=True)
             time.sleep(every)
     except KeyboardInterrupt:
         print("\nЗупинено.")
