@@ -254,6 +254,55 @@ python scripts/triage.py --eval --data data --limit 500
 > substantially lower. The baseline is useful as a working skeleton and as a floor for
 > comparison, not as a quality forecast.
 
+### Shadow mode: comparing engines on live traffic, without risking it
+
+Offline evals need gold labels, which exist in synthetic data and never in production —
+nobody is going to hand-annotate 2,200 tickets a month so you can compare two engines.
+Just switching engines and watching CSAT means the customers find your regression before
+you do. Shadow mode is the third option: **both engines run on live traffic, only one has
+consequences.**
+
+It is a third idempotent pass ([`pass_shadow`](scripts/zammad_worker.py:295)), not a
+parallel call inside triage. That is deliberate: a shadow engine must never add latency to
+the operator's path and must never be able to break it. It runs after the fact, on its own
+schedule, reads the same customer text, and writes only to `data/live/shadow.jsonl` — it
+makes no `set_routing`, `add_tag`, `post_note` or `send_reply` call at all, and a shadow
+engine crash is recorded as a row with an `error` field rather than propagated.
+
+```bash
+python scripts/zammad_worker.py --login … --password … \
+    --pass shadow --engine rules --shadow-engine llm
+python scripts/eval_shadow.py
+```
+
+Launcher items **S** (shadow run) and **T** (the report). `--shadow-engine` defaults to the
+opposite of `--engine`, and refuses to run if the two resolve to the same engine.
+
+[eval_shadow.py](scripts/eval_shadow.py) reports agreement on category, subcategory, route,
+priority and the draft/refuse decision; the actual disagreements; latency for both; and the
+part that matters:
+
+**The counterfactual.** For tickets where the operator has already replied, `sent_text` is
+known — what a real person actually sent to a real customer. The same `edit_ratio` used for
+the primary draft is computed for the shadow draft, which nobody ever saw. So the question
+"whose drafts would have needed fewer edits" gets answered from live traffic, with no
+annotation and no risk. The feedback loop built to improve a model turns out to also be the
+mechanism for choosing between models: one signal, used twice.
+
+**And here is the trap, which is worth more than the numbers.** On the first real run the
+shadow engine scored a mean edit_ratio of 0.710 against the primary's 0.001 — apparently a
+crushing loss. It is not a quality measurement at all. The operator had sent the *primary's*
+draft verbatim, so `sent_text` **is** the primary's text; measuring the shadow against it
+measures how differently the second engine phrases things, not how good it is. Send the
+shadow's draft instead and the numbers invert.
+
+The counterfactual is only honest when the primary engine alternates between tickets (so
+each engine has tickets where its draft was the one sent — at which point you are running a
+real A/B), or when operators write replies without leaning on either draft. This is not a
+bug in the implementation; it is a property of shadow comparison that exists in every
+production system that does it. The report prints an explicit warning below 10 tickets with
+feedback, but it cannot detect this confound on its own.
+
 ### Retrieval: a real one, and how to know it is real
 
 Retrieval used to be a lie. `retrieve_kb()` looked up a hand-written
@@ -561,7 +610,8 @@ scripts/
   triage_llm.py  — same contract on a local LLM; model reads and writes, code decides
   retriever.py / kb_index.py — embedding retrieval over the KB, local or Qdrant
   eval_retrieval.py — scores retrieval on its own: recall@k, MRR, stale-article rate
-  zammad_worker.py — the add-on: triage pass + operator-feedback pass, --engine rules|llm
+  eval_shadow.py — primary vs shadow engine: agreement and the operator counterfactual
+  zammad_worker.py — the add-on: triage, operator-feedback and shadow passes
   demo_reset.py / demo_inbox.py — clean stand and four seeded customer emails
   e2e_demo.py    — the whole chain in one run; start.ps1 — launcher menu
 tests/         — determinism, span integrity, rubrics, distributions

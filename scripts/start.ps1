@@ -3,7 +3,8 @@
 #   .\start.ps1 -Action all  -> panel + Zammad, no menu
 
 param([ValidateSet("", "panel", "all", "zammad", "e2e", "baseline", "regen", "report",
-                   "stop", "check", "reset", "inbox", "watch", "llm", "llmeval")]
+                   "stop", "check", "reset", "inbox", "watch", "llm", "llmeval",
+                   "shadow", "shadowreport")]
       [string]$Action = "",
       [switch]$KeepOpen)
 
@@ -233,6 +234,26 @@ function Invoke-LlmTriage {
     } finally { Pop-Location }
 }
 
+function Invoke-Shadow {
+    if (-not (Test-Creds)) { return }
+    if (-not (Test-Port 8080)) { Say "Zammad не запущено." "Yellow"; return }
+    Say "Тіньовий прогін: другий двигун триажить ті самі тікети мовчки — нічого в" "Cyan"
+    Say "Zammad не пишеться, лише data/live/shadow.jsonl." "Cyan"
+    Push-Location $Root
+    try {
+        $env:PYTHONIOENCODING = "utf-8"
+        python scripts/zammad_worker.py --login $ZamLogin --password $ZamPass --pass shadow
+    } finally { Pop-Location }
+}
+
+function Invoke-ShadowReport {
+    Push-Location $Root
+    try {
+        $env:PYTHONIOENCODING = "utf-8"
+        python scripts/eval_shadow.py --data data
+    } finally { Pop-Location }
+}
+
 function Invoke-Watch {
     if (-not (Test-Creds)) { return }
     if (-not (Test-Port 8080)) { Say "Zammad не запущено." "Yellow"; return }
@@ -271,6 +292,8 @@ function Show-Menu {
         Say "  -- локальна LLM ------------------------------" "DarkGray"
         Say "   N  Тріаж локальною моделлю (Ollama)"
         Say "   L  Точність LLM-двигуна проти голд-міток"
+        Say "   S  Тіньовий прогін (другий двигун мовчки)"
+        Say "   T  Звіт: основний двигун проти тіньового"
         Say "   Q  Вихід"
         Show-Status
         $choice = Read-Host "`n  Вибір"
@@ -288,6 +311,8 @@ function Show-Menu {
             "W" { Invoke-Watch }
             "N" { Invoke-LlmTriage }
             "L" { Invoke-LlmEval }
+            "S" { Invoke-Shadow }
+            "T" { Invoke-ShadowReport }
             "Q" { return }
             ""  { }
             default { Say "  Немає такого пункту" "Yellow" }
@@ -311,6 +336,8 @@ try {
         "watch"  { Invoke-Watch }
         "llm"     { Invoke-LlmTriage }
         "llmeval" { Invoke-LlmEval }
+        "shadow"       { Invoke-Shadow }
+        "shadowreport" { Invoke-ShadowReport }
         default  { Show-Menu }
     }
 } catch {

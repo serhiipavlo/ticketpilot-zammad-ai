@@ -1,6 +1,6 @@
 """The add-on skeleton: triage Zammad tickets and collect operator feedback.
 
-Two passes, both idempotent:
+Three passes, all idempotent:
 
   triage    — every ticket without the `tp:triaged` tag gets classified, routed,
               tagged and an internal note with the draft (FR-1..FR-6).
@@ -8,8 +8,21 @@ Two passes, both idempotent:
   feedback  — every triaged ticket that already has an outgoing agent reply is
               compared against the draft -> accepted / edited / rejected (FR-7).
               Records are appended to data/live/operator_actions.jsonl.
+  shadow    — SHADOW MODE: every triaged ticket is re-triaged by a second engine,
+              purely for comparison. Records are appended to data/live/shadow.jsonl.
+
+Shadow mode is deliberately a third pass, not a second engine call bolted onto
+pass_triage. A shadow engine exists to answer "would the other engine have served
+operators better?" — a question that can only be answered honestly if the shadow run
+can never influence what the operator actually sees. Bolting it into pass_triage would
+mean every operator-facing ticket now waits on two model calls instead of one, and any
+bug in the shadow engine (a bad prompt, a slow model, an exception) could take down the
+live path. Running it as its own pass, after the fact, on its own schedule, means the
+shadow engine is physically incapable of touching the helpdesk: see pass_shadow's
+contract comment below.
 
   python scripts/zammad_worker.py --login admin@technova.test --password ... --pass both
+  python scripts/zammad_worker.py --login ... --password ... --pass shadow --shadow-engine llm
 """
 
 import argparse
@@ -35,12 +48,17 @@ ENGINE = rules_engine.triage
 MODEL_VERSION = rules_engine.MODEL_VERSION
 
 
-def use_engine(name, host=None, model=None):
-    """'rules' or 'llm'. Returns the human-readable version string."""
-    global ENGINE, MODEL_VERSION
+def build_engine(name, host=None, model=None):
+    """'rules' or 'llm' -> (engine_callable, version_string).
+
+    Pulled out of use_engine() so shadow mode can hold two engines alive at the same
+    time (the primary one pass_triage/pass_feedback use, plus a shadow one pass_shadow
+    uses) without them fighting over the same module globals. use_engine() below is
+    kept as a thin wrapper that still sets ENGINE/MODEL_VERSION, so nothing that only
+    needs one engine (the CLI's primary engine, the existing tests) has to change.
+    """
     if name == "rules":
-        ENGINE, MODEL_VERSION = rules_engine.triage, rules_engine.MODEL_VERSION
-        return MODEL_VERSION
+        return rules_engine.triage, rules_engine.MODEL_VERSION
     import triage_llm                                # noqa: E402  (optional dependency)
     llm = triage_llm.Llm(host or triage_llm.HOST, model or triage_llm.MODEL)
     ok, names = llm.ping()
@@ -48,10 +66,33 @@ def use_engine(name, host=None, model=None):
         raise SystemExit(f"Модель {llm.model} недоступна на {llm.host}. "
                          f"Наявні: {', '.join(names) or '—'}")
     # a fresh client per ticket, so latency and tokens are per-ticket, not cumulative
-    ENGINE = lambda *a, **kw: triage_llm.triage(          # noqa: E731
+    engine = lambda *a, **kw: triage_llm.triage(          # noqa: E731
         *a, llm=triage_llm.Llm(llm.host, llm.model), **kw)
-    MODEL_VERSION = triage_llm.MODEL_VERSION
+    return engine, triage_llm.MODEL_VERSION
+
+
+def use_engine(name, host=None, model=None):
+    """'rules' or 'llm'. Sets the ENGINE/MODEL_VERSION globals and returns the version."""
+    global ENGINE, MODEL_VERSION
+    ENGINE, MODEL_VERSION = build_engine(name, host, model)
     return MODEL_VERSION
+
+
+def resolve_shadow_engine(primary_name, shadow_arg):
+    """Picks the shadow engine name: the explicit --shadow-engine if given, else the
+    opposite of the primary. Raises SystemExit if the two would be identical --
+    comparing an engine with itself can only ever "agree" 100% of the time, which is
+    not a comparison, so this is refused rather than silently producing a useless
+    report. Split out from main() so the refusal can be unit-tested without a live
+    Zammad or Ollama (see tests/test_shadow.py).
+    """
+    name = shadow_arg or ("llm" if primary_name == "rules" else "rules")
+    if name == primary_name:
+        raise SystemExit(
+            "--shadow-engine збігається з --engine "
+            f"({name}) — порівнювати двигун сам із собою немає сенсу.")
+    return name
+
 
 TRIAGED_TAG = "tp:triaged"
 DRAFT_SUBJECT = "AI draft — review before sending"
@@ -182,7 +223,12 @@ def pass_triage(hd, data_dir, verbose=True):
         if not cust:
             cust = {"first_name": cust_rec.get("firstname") or "there",
                     "segment": "regular"}
+        # measured by the worker, not by the engine: the rules engine reports no latency
+        # of its own, and a wall clock stopped in the same place for both is the only
+        # way the shadow report can put the two engines in one column
+        t0 = time.time()
         r = ENGINE(text, cust, orders, kb, repeat=False)
+        elapsed_ms = int((time.time() - t0) * 1000)
 
         p = r["predicted"]
         hd.set_routing(t["id"], p["route_group"], p["priority"])
@@ -195,7 +241,7 @@ def pass_triage(hd, data_dir, verbose=True):
             "ticket_number": t["number"], "zammad_id": t["id"], "created_at": now_iso(),
             "title": t.get("title"), "customer_email": cust_rec.get("email"),
             "customer_name": cust.get("name") or cust_rec.get("firstname"),
-            "refuse_reason_text": r["refuse_reason_text"],
+            "refuse_reason_text": r["refuse_reason_text"], "latency_ms": elapsed_ms,
             **{k: r[k] for k in ("model_version", "action", "refuse_reason",
                                  "predicted", "entities", "text", "citations")},
         })
@@ -250,40 +296,134 @@ def pass_feedback(hd, verbose=True):
     return out
 
 
-def run_once(hd, data_dir, phase, verbose=True):
-    """One sweep. Returns (triaged, feedback) counts."""
-    triaged = feedback = 0
-    if phase in ("triage", "both"):
+def pass_shadow(hd, data_dir, shadow_engine, shadow_version, verbose=True):
+    """SHADOW MODE: re-triage already-triaged tickets with a second engine, for
+    comparison only.
+
+    # SHADOW CONTRACT — read this before touching this function.
+    # pass_shadow must NEVER call hd.set_routing, hd.add_tag, hd.post_note or
+    # hd.send_reply. It only reads (hd.tags, hd.articles, hd.customer) and appends
+    # to data/live/shadow.jsonl. If a change here needs one of those write calls,
+    # it does not belong in this function — it belongs in pass_triage.
+    # This is what makes the shadow engine physically incapable of breaking, slowing
+    # down or otherwise touching the operator-facing ticket.
+
+    Only tickets pass_triage already handled (tagged tp:triaged) are eligible — shadow
+    mode measures "what would the OTHER engine have said", so it needs the primary's
+    verdict to exist first. Idempotency mirrors pass_feedback: skip (zammad_id, engine)
+    pairs already written, keyed by engine so re-running with a different
+    --shadow-engine later adds new rows instead of being silently skipped.
+    """
+    customers, orders, kb = load_reference(data_dir)
+
+    drafts_path = os.path.join(LIVE_DIR, "drafts.jsonl")
+    drafts_by_id = {}
+    if os.path.exists(drafts_path):
+        for d in load_jsonl(drafts_path):
+            drafts_by_id[d["zammad_id"]] = d           # last triage record wins
+
+    seen = set()
+    shadow_path = os.path.join(LIVE_DIR, "shadow.jsonl")
+    if os.path.exists(shadow_path):
+        seen = {(r["zammad_id"], r["engine"]) for r in load_jsonl(shadow_path)}
+
+    out = []
+    for t in hd.open_tickets():
+        if TRIAGED_TAG not in hd.tags(t["id"]):
+            continue
+        if (t["id"], shadow_version) in seen:
+            continue
+        primary = drafts_by_id.get(t["id"])
+        if not primary:
+            # triaged before drafts.jsonl existed, or by a run that predates this
+            # feature — nothing to compare against, so nothing useful to record
+            continue
+        arts = hd.articles(t["id"])
+        text = first_customer_text(arts)
+        if not text:
+            continue
+        cust_rec = hd.customer(t["customer_id"])
+        cust = customers.get((cust_rec.get("email") or "").lower(), {})
+        if not cust:
+            cust = {"first_name": cust_rec.get("firstname") or "there",
+                    "segment": "regular"}
+
+        row = {"zammad_id": t["id"], "ticket_number": t["number"], "created_at": now_iso(),
+               "engine": shadow_version, "primary_engine": primary.get("model_version"),
+               "error": None}
+        try:
+            t0 = time.time()
+            r = shadow_engine(text, cust, orders, kb, repeat=False)
+            # same wall clock as pass_triage, so the two columns are comparable
+            row["latency_ms"] = int((time.time() - t0) * 1000)
+            row.update({k: r[k] for k in ("action", "refuse_reason", "predicted",
+                                          "entities", "text", "citations")})
+        except Exception as e:
+            # a shadow failure is data (the shadow engine has a bug/timeout on this
+            # ticket), never a crash -- the operator path already finished long ago
+            row["error"] = f"{type(e).__name__}: {e}"[:300]
+
+        append_jsonl("shadow.jsonl", row)
+        out.append(row)
+        if verbose:
+            if row["error"]:
+                print(f"  #{t['number']}  ПОМИЛКА  {row['error']}")
+            else:
+                p = row["predicted"]
+                mark = "=" if p["category"] == primary["predicted"]["category"] else "≠"
+                print(f"  #{t['number']}  {row['action']:<11} {p['category']}/{p['subcategory']}"
+                      f"  {mark} основний: {primary['predicted']['category']}"
+                      f"/{primary['predicted']['subcategory']}")
+    return out
+
+
+def run_once(hd, data_dir, phase, shadow=None, verbose=True):
+    """One sweep. Returns (triaged, feedback, shadowed) counts.
+
+    shadow, when given, is (engine_callable, version_string) for the shadow engine —
+    kept separate from the module-level ENGINE/MODEL_VERSION the primary passes use.
+    """
+    triaged = feedback = shadowed = 0
+    if phase in ("triage", "both", "all"):
         if verbose:
             print(f"Тріаж ({MODEL_VERSION}):")
         triaged = len(pass_triage(hd, data_dir, verbose=verbose))
         if verbose:
             print(f"  оброблено: {triaged}")
-    if phase in ("feedback", "both"):
+    if phase in ("feedback", "both", "all"):
         if verbose:
             print("Зворотний звʼязок операторів (FR-7):")
         feedback = len(pass_feedback(hd, verbose=verbose))
         if verbose:
             print(f"  нових подій: {feedback}")
-    return triaged, feedback
+    if phase in ("shadow", "all") and shadow:
+        shadow_engine, shadow_version = shadow
+        if verbose:
+            print(f"Тіньовий тріаж ({shadow_version}, мовчки, нічого не пише в Zammad):")
+        shadowed = len(pass_shadow(hd, data_dir, shadow_engine, shadow_version, verbose=verbose))
+        if verbose:
+            print(f"  оброблено: {shadowed}")
+    return triaged, feedback, shadowed
 
 
-def watch(hd, data_dir, phase, every):
+def watch(hd, data_dir, phase, every, shadow=None):
     """Poll forever so the operator can just work in the Zammad UI.
 
-    Both passes are idempotent (tag check / already-seen check), so re-running them
+    All passes are idempotent (tag check / already-seen check), so re-running them
     every few seconds costs nothing and never double-writes.
     """
     print(f"Нагляд за {hd.api.base}: кожні {every} с, фази: {phase}. Ctrl+C — зупинити.\n")
     try:
         while True:
-            t, f = run_once(hd, data_dir, phase, verbose=False)
-            if t or f:
+            t, f, s = run_once(hd, data_dir, phase, shadow=shadow, verbose=False)
+            if t or f or s:
                 stamp = now_iso()[11:19]
                 if t:
                     print(f"  [{stamp}] нових чернеток: {t}")
                 if f:
                     print(f"  [{stamp}] нових дій оператора: {f}")
+                if s:
+                    print(f"  [{stamp}] нових тіньових прогонів: {s}")
             time.sleep(every)
     except KeyboardInterrupt:
         print("\nЗупинено.")
@@ -296,10 +436,17 @@ def main():
     ap.add_argument("--password", required=True)
     ap.add_argument("--data", default="data")
     ap.add_argument("--pass", dest="phase", default="both",
-                    choices=["triage", "feedback", "both"])
+                    choices=["triage", "feedback", "shadow", "both", "all"],
+                    help="both = triage+feedback (default); all = triage+feedback+shadow. "
+                         "shadow is opt-in, not folded into 'both', because it costs a "
+                         "second engine's worth of model time")
     ap.add_argument("--engine", default="rules", choices=["rules", "llm"],
                     help="rules = triage.py (без моделі), llm = triage_llm.py (Ollama)")
-    ap.add_argument("--model", help="назва моделі для --engine llm")
+    ap.add_argument("--shadow-engine", dest="shadow_engine", choices=["rules", "llm"],
+                    default=None,
+                    help="двигун для --pass shadow/all. За замовчуванням — протилежний "
+                         "до --engine (порівнювати двигун сам із собою немає сенсу)")
+    ap.add_argument("--model", help="назва моделі для --engine/--shadow-engine llm")
     ap.add_argument("--llm-host", dest="llm_host", help="адреса Ollama")
     ap.add_argument("--watch", action="store_true",
                     help="не виходити, а опитувати Zammad по колу")
@@ -311,11 +458,18 @@ def main():
     version = use_engine(args.engine, args.llm_host, args.model)
     print(f"Двигун: {version}\n")
 
+    shadow = None
+    if args.phase in ("shadow", "all"):
+        shadow_name = resolve_shadow_engine(args.engine, args.shadow_engine)
+        shadow_fn, shadow_version = build_engine(shadow_name, args.llm_host, args.model)
+        print(f"Тіньовий двигун: {shadow_version}\n")
+        shadow = (shadow_fn, shadow_version)
+
     hd = Helpdesk(Api(args.url, args.login, args.password))
     if args.watch:
-        watch(hd, args.data, args.phase, args.every)
+        watch(hd, args.data, args.phase, args.every, shadow=shadow)
     else:
-        run_once(hd, args.data, args.phase)
+        run_once(hd, args.data, args.phase, shadow=shadow)
 
 
 if __name__ == "__main__":

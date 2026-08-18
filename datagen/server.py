@@ -4,12 +4,24 @@ Zero dependencies: ThreadingHTTPServer from stdlib, all data loaded in memory.
 Run: python -m datagen serve --data data --port 8765
 """
 
+import difflib
 import json
 import os
 import statistics
+import sys
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+# The live board's shadow counterfactual (Store.live() below) needs to grade a shadow
+# draft against what the operator actually sent, exactly the way zammad_worker.py does
+# it for the primary draft -- reusing to_text/norm_ws here instead of reimplementing
+# them is what keeps "edit_ratio" meaning the same thing everywhere it's shown.
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SCRIPTS = os.path.join(_ROOT, "scripts")
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+from zammad_worker import norm_ws, to_text            # noqa: E402
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -291,16 +303,31 @@ class Store:
 
         data/live is append-only and grows while an operator works, so nothing here
         is cached: the files hold a handful of rows and the board must never show a
-        stale verdict. Each draft is joined with the operator's decision, if any.
+        stale verdict. Each draft is joined with the operator's decision, if any, and
+        (when shadow mode has run) the shadow engine's verdict on the same ticket --
+        see zammad_worker.pass_shadow for how that row gets there and why it can never
+        be anything but read-only with respect to Zammad itself.
         """
         live_dir = os.path.join(self.dir, "live")
         drafts = _load_soft(os.path.join(live_dir, "drafts.jsonl"))
         actions = _load_soft(os.path.join(live_dir, "operator_actions.jsonl"))
+        shadow = _load_soft(os.path.join(live_dir, "shadow.jsonl"))
         by_ticket = {a["zammad_id"]: a for a in actions}   # last decision wins
+        shadow_by_ticket = {s["zammad_id"]: s for s in shadow}   # last shadow run wins
 
         rows = []
         for d in drafts:
-            rows.append({**d, "feedback": by_ticket.get(d["zammad_id"])})
+            fb = by_ticket.get(d["zammad_id"])
+            s = shadow_by_ticket.get(d["zammad_id"])
+            if s and not s.get("error") and s.get("action") == "draft" and s.get("text") \
+                    and fb and fb.get("sent_text"):
+                # same edit_ratio formula pass_feedback uses for the primary draft, so
+                # the two numbers the frontend shows side by side mean the same thing
+                s_ratio = 1 - difflib.SequenceMatcher(
+                    None, norm_ws(to_text(s["text"])),
+                    norm_ws(to_text(fb["sent_text"]))).ratio()
+                s = {**s, "edit_ratio": round(s_ratio, 3)}
+            rows.append({**d, "feedback": fb, "shadow": s})
         rows.sort(key=lambda r: r.get("zammad_id", 0), reverse=True)
 
         drafted = [r for r in rows if r["action"] == "draft"]
@@ -310,6 +337,27 @@ class Store:
             counts[r["feedback"]["action"]] = counts.get(r["feedback"]["action"], 0) + 1
         # the brief counts "< 20% edited" as accepted too (section 1.4)
         by_rule = [r for r in answered if r["feedback"]["accepted_by_rule"]]
+
+        # ---- shadow aggregates: agreement + counterfactual, both best-effort -------
+        # (a ticket can have a shadow row that errored out, or no shadow row at all --
+        # both are simply excluded rather than treated as a disagreement/loss)
+        shadow_ok = [r for r in rows if r["shadow"] and not r["shadow"].get("error")]
+        action_agree = [1.0 if r["action"] == r["shadow"]["action"] else 0.0
+                        for r in shadow_ok]
+
+        wins_primary = wins_shadow = ties = 0
+        for r in answered:
+            s = r["shadow"]
+            if not s or "edit_ratio" not in s:
+                continue
+            p_ratio, s_ratio = r["feedback"]["edit_ratio"], s["edit_ratio"]
+            if s_ratio < p_ratio:
+                wins_shadow += 1
+            elif p_ratio < s_ratio:
+                wins_primary += 1
+            else:
+                ties += 1
+        counterfactual_n = wins_primary + wins_shadow + ties
 
         summary = {
             "tickets": len(rows),
@@ -323,6 +371,16 @@ class Store:
             "accept_rate": len(by_rule) / len(answered) if answered else 0.0,
             "mean_edit_ratio": _mean([r["feedback"]["edit_ratio"] for r in answered]),
             "model_version": rows[0]["model_version"] if rows else None,
+            "shadow": {
+                "engine": shadow[-1]["engine"] if shadow else None,
+                "tickets": len(shadow_by_ticket),
+                "comparable": len(shadow_ok),
+                "action_agree_rate": _mean(action_agree),
+                "counterfactual_n": counterfactual_n,
+                "wins_primary": wins_primary,
+                "wins_shadow": wins_shadow,
+                "ties": ties,
+            },
         }
         return {"rows": rows, "summary": summary}
 

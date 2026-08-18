@@ -622,6 +622,46 @@ function verdictCell(row) {
        + ` <span class="edit-pct">${pct(fb.edit_ratio, 0)} правок</span>${rule}`;
 }
 
+function shadowBlock(row) {
+  // No shadow row for this ticket (shadow mode never ran, or hasn't reached it yet):
+  // render nothing at all rather than an empty box -- absence here is the common case.
+  const s = row.shadow;
+  if (!s) return "";
+
+  if (s.error) {
+    return `<div class="kv section-gap">
+      <div class="k">Тіньовий двигун</div>
+      <div><span class="chip mono">${esc(s.engine)}</span>
+        <span class="badge warn" data-tip="${esc(s.error)}">помилка тіньового прогону</span></div>
+    </div>`;
+  }
+
+  const p = row.predicted, sp = s.predicted;
+  const agree = row.action === s.action && p.category === sp.category
+    && p.subcategory === sp.subcategory && p.route_group === sp.route_group
+    && p.priority === sp.priority;
+  const verdict = agree
+    ? `<span class="assist accepted">згоден з основним</span>`
+    : `<span class="assist rejected">розійшовся з основним</span>`;
+
+  const editRow = ("edit_ratio" in s)
+    ? `<div class="k">Правки (контрфакт.)</div>
+       <div><span class="edit-pct">основний ${pct(row.feedback.edit_ratio, 0)}</span> ·
+       <span class="edit-pct">тіньовий ${pct(s.edit_ratio, 0)}</span>
+       <span class="hint">(порівняно з тим, що оператор реально надіслав)</span></div>`
+    : "";
+
+  return `<div class="kv section-gap">
+    <div class="k">Тіньовий двигун</div>
+    <div class="mono">${esc(s.engine)}</div>
+    <div class="k">Тіньовий прогноз</div>
+    <div>${catChip(sp.category)} ${esc(sp.subcategory)} ${confMeter(sp.confidence)} · ${verdict}</div>
+    <div class="k">Тіньове рішення</div>
+    <div>${AI_ACTION[s.action] || s.action} · ${esc(sp.route_group)} · ${prioBadge(sp.priority)}</div>
+    ${editRow}
+  </div>`;
+}
+
 function livePanel(row) {
   const fb = row.feedback;
   const p = row.predicted;
@@ -633,7 +673,7 @@ function livePanel(row) {
       <div class="k">Джерела</div><div>${(row.citations || []).map(c => `<a class="cite" href="#/kb/${c}">${c}</a>`).join(" ") || "—"}</div>
       <div class="k">Сутності</div><div>${(row.entities || []).map(e => `<span class="chip" data-tip="${esc(e.type)} · впевненість ${e.confidence}">${esc(e.text)}</span>`).join(" ") || "—"}</div>
       <div class="k">Модель</div><div class="mono">${esc(row.model_version)}</div>
-    </div>`;
+    </div>${shadowBlock(row)}`;
 
   if (row.action !== "draft") {
     return `<div class="live-panel">${meta}
@@ -700,6 +740,9 @@ function renderLive(data) {
               `${s.counts.accepted} з ${s.answered} · ціль ≥ 55%`)}
         ${kpi("Середній обсяг правок", s.answered ? pct(s.mean_edit_ratio, 0) : "—",
               `відредаговано ${s.counts.edited} · переписано ${s.counts.rejected}`)}
+        ${s.shadow && s.shadow.tickets ? kpi("Згода з тіньовим двигуном",
+              s.shadow.comparable ? pct(s.shadow.action_agree_rate, 0) : "—",
+              `${s.shadow.comparable} з ${s.shadow.tickets} · ${esc(s.shadow.engine || "—")}`) : ""}
       </div>
 
       <div class="card" style="padding:0 4px">
