@@ -23,8 +23,21 @@ from datagen import textbank as tb                                    # noqa: E4
 from datagen.catalog import (CHANNEL_TEXT, GROUPS, KB_COVERAGE,       # noqa: E402
                              PRODUCTS, SUBCAT_TO_CAT)
 from datagen.tickets import compute_priority                          # noqa: E402
+from retriever import RetrieverUnavailable, build_backend             # noqa: E402
 
 MODEL_VERSION = "tp-baseline-v1"
+
+# TP_RETRIEVER selects the retrieval engine used by retrieve_kb():
+#   "embedding" (default)  real, embedding-based retrieval (see retriever.py)
+#   "oracle"                the old subcategory -> article hardcoded map, kept only so
+#                            the two can be compared side by side (see eval_retrieval.py)
+# TP_RETRIEVER_BACKEND further picks the index backend for "embedding": "local" (default,
+# reads data/reference/kb_index.json) or "qdrant" (Qdrant REST).
+RETRIEVER_MODE = os.environ.get("TP_RETRIEVER", "embedding")
+RETRIEVER_BACKEND = os.environ.get("TP_RETRIEVER_BACKEND", "local")
+
+_retriever = None            # lazy singleton: one embedding backend per process, not
+                             # rebuilt per ticket -- see _get_retriever()
 
 # --- FR-1: keyword tables. (phrase, weight); weight 2 = strong signal. ---
 KEYWORDS = {
@@ -183,8 +196,14 @@ def extract_entities(text, orders_by_id=None):
     return sorted(out, key=lambda e: e["start"])
 
 
-def retrieve_kb(subcat, text, kb):
-    """Subcategory coverage first, then term overlap as a tiebreak/fallback."""
+def _retrieve_kb_oracle(subcat, text, kb):
+    """The pre-embedding behaviour: subcategory coverage first, then term overlap as a
+    tiebreak/fallback. This is an ORACLE, not retrieval -- it is keyed off the gold
+    subcategory the generator itself assigned, so it can never miss, never rank a wrong
+    article first, and (because KB_COVERAGE only lists the fresh articles) never surface
+    a stale one. Kept for TP_RETRIEVER=oracle, so eval_retrieval.py can print real
+    retrieval numbers next to this one, and as the fallback when the embedding backend
+    is unreachable (see retrieve_kb below) -- degraded-but-alive beats a crash."""
     ids = list(KB_COVERAGE.get(subcat, []))
     if ids:
         return ids
@@ -197,6 +216,33 @@ def retrieve_kb(subcat, text, kb):
         scored.append((overlap, a["kb_id"]))
     scored.sort(reverse=True)
     return [kid for score, kid in scored[:1] if score >= 6]
+
+
+def _get_retriever(kb):
+    global _retriever
+    if _retriever is None:
+        _retriever = build_backend(RETRIEVER_BACKEND, kb=kb)
+    return _retriever
+
+
+def retrieve_kb(subcat, text, kb):
+    """Real, embedding-based KB retrieval (see retriever.py): embeds `text` (the actual
+    ticket, not the subcategory) and ranks it against the KB, returning kb_ids above the
+    score threshold, best first. Unlike the old oracle this can legitimately return
+    nothing -- which is what makes the FR-6 'no_kb_article' refusal a real signal -- and
+    it can surface a stale article (KB-003/KB-009/KB-012), which is a finding to measure
+    (see eval_retrieval.py), not a bug to hide by peeking at the hidden _sim field.
+
+    Degrades to the oracle lookup if the embedding backend or index is unavailable, so a
+    missing Ollama/Qdrant service degrades triage rather than crashing it (same contract
+    triage_llm.py already has for the chat model)."""
+    if RETRIEVER_MODE == "oracle":
+        return _retrieve_kb_oracle(subcat, text, kb)
+    try:
+        hits = _get_retriever(kb).search(text, k=3)
+        return [h["kb_id"] for h in hits]
+    except RetrieverUnavailable:
+        return _retrieve_kb_oracle(subcat, text, kb)
 
 
 def build_draft(subcat, values):

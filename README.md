@@ -254,6 +254,67 @@ python scripts/triage.py --eval --data data --limit 500
 > substantially lower. The baseline is useful as a working skeleton and as a floor for
 > comparison, not as a quality forecast.
 
+### Retrieval: a real one, and how to know it is real
+
+Retrieval used to be a lie. `retrieve_kb()` looked up a hand-written
+`{subcategory: [kb_id]}` table, keyed off the very label the generator had assigned. It
+could not miss, could not rank a wrong article first, and could not surface a stale one —
+so three whole classes of production failure were invisible.
+
+It is now embedding-based ([retriever.py](scripts/retriever.py)): the ticket text is
+embedded with `bge-m3` through Ollama and ranked against the 23 KB articles by cosine
+similarity, with a score threshold below which **nothing** is returned. That last part is
+what turns the FR-6 `no_kb_article` refusal from decoration into a real signal.
+
+```bash
+python scripts/kb_index.py --build          # embed the KB, writes data/reference/kb_index.json
+python scripts/kb_index.py --check          # is the index still in sync with the KB?
+python scripts/eval_retrieval.py --limit 300
+TP_RETRIEVER=oracle python scripts/triage.py --eval --data data --limit 60   # the old behaviour
+```
+
+Two backends behind one interface: `LocalIndex` (pure-Python cosine over a JSON index, the
+default, zero dependencies) and `QdrantIndex` (Qdrant over REST, `--backend qdrant`). They
+return identical rankings; the vector store is an implementation detail, which is the point
+of putting it behind an interface. If the index or Ollama is unreachable, retrieval falls
+back to the oracle rather than taking the pipeline down.
+
+**Retrieval is evaluated on its own** ([eval_retrieval.py](scripts/eval_retrieval.py)) —
+2857 gold rows carry `kb_article_ids`, so ranking quality can be scored without touching
+classification. This separation is the whole lesson: in a RAG system the failure is
+usually in retrieval, but it *presents* as the model hallucinating, and a team that only
+measures answer quality will spend months tuning prompts against a retrieval bug.
+
+| | real (bge-m3) | oracle |
+|---|---|---|
+| recall@1 | 63.6% | 100% |
+| recall@3 | 91.4% | 100% |
+| recall@5 | 96.9% | 100% |
+| MRR | 0.777 | 1.000 |
+
+Only one triage metric moves: the draft/refuse decision, 100% → 91.7%. Classification,
+entities, priority and routing are untouched, because retrieval sits downstream of them.
+The 100% was never quality — it was the oracle never letting the refusal branch fire.
+
+**The finding that matters.** Stale articles (KB-003 / KB-009 / KB-012 — outdated, contradicting
+the current ones, all still `status: "active"`) now surface in **4.2% of top-1 results and
+30.5% of top-3**. The oracle reported 0%, not because it was good but because those
+articles were never in its table. Risk 1.8 from the brief — "the knowledge base is stale
+and contradictory" — has been in the data since day one and only now has a number
+attached: roughly one draft in twenty is grounded on a document that contradicts current
+policy, and it will cite it confidently, in the correct format.
+
+Note that `triage_llm.py` grounds on `citations[0]` only, so the number that governs draft
+quality is recall@**1** = 63.6%, not the prettier recall@3. Reporting @3 or @5 because the
+figure looks better, while generation uses top-1, is a standard way to mislead yourself
+with RAG metrics.
+
+The threshold (0.55) was derived from a score distribution, not guessed: correct top-1 hits
+have a median cosine of 0.663, true "nothing fits" cases 0.514, and wrong hits sit between
+them at 0.610. The distributions overlap, so no clean cut exists — 0.55 catches 67% of the
+genuine no-match cases at the cost of 4% of good answers, deliberately biased that way
+because the cost matrix (1.5) prices a false refusal as cheap.
+
 ### The LLM engine (local, no cloud)
 
 [triage_llm.py](scripts/triage_llm.py) implements the exact same contract on top of a
@@ -498,6 +559,8 @@ sandbox/       — Mailpit override for the upstream Zammad stack, plus a local 
 scripts/
   triage.py      — rules engine (FR-1..FR-6), the baseline to beat
   triage_llm.py  — same contract on a local LLM; model reads and writes, code decides
+  retriever.py / kb_index.py — embedding retrieval over the KB, local or Qdrant
+  eval_retrieval.py — scores retrieval on its own: recall@k, MRR, stale-article rate
   zammad_worker.py — the add-on: triage pass + operator-feedback pass, --engine rules|llm
   demo_reset.py / demo_inbox.py — clean stand and four seeded customer emails
   e2e_demo.py    — the whole chain in one run; start.ps1 — launcher menu
