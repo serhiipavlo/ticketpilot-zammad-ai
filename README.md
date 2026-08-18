@@ -303,6 +303,40 @@ bug in the implementation; it is a property of shadow comparison that exists in 
 production system that does it. The report prints an explicit warning below 10 tickets with
 feedback, but it cannot detect this confound on its own.
 
+### Engine alternation: making the counterfactual honest
+
+The confound above has a fix: alternate which engine is primary. Then each engine has
+tickets where **its** draft was the one the operator actually saw and edited, and "mean
+edit_ratio of the draft that was shown, grouped by engine" becomes a measurement instead
+of an artifact.
+
+```bash
+python scripts/zammad_worker.py --login … --password … --pass all --engine ab
+python scripts/eval_shadow.py
+```
+
+Launcher item **A**. `--ab-engines` names the pool (default `rules,llm`).
+
+Assignment is `zammad_id % len(engines)` ([`assign_arm`](scripts/zammad_worker.py:98)) —
+**deterministic on purpose**. `pass_triage` is idempotent and gets re-run constantly, by
+every manual pass and every `--watch` poll. A random or counter-based choice would be free
+to hand the same ticket a different primary on a later run, quietly mixing two engines'
+drafts under one ticket and corrupting the very comparison the A/B exists to make.
+
+Under `ab`, `--shadow-engine` defaults to `complement`: the shadow is whichever pool engine
+was *not* primary for that ticket. Every ticket ends up with both drafts, while the one
+actually sent alternates.
+
+`eval_shadow.py` gains an A/B section reporting, per arm: n, mean and median edit_ratio,
+accepted and accepted-by-rule rates, arm balance, and — the column that stops the table
+from lying — **refusal rate**. An engine that declines to draft more often looks better on
+edit_ratio purely by drafting less, on the easy tickets only. Without that column you can
+read the result exactly backwards.
+
+The old counterfactual section is kept, relabelled as the secondary confounded view. Under
+`ab` its confound shrinks but does not vanish: a shadow draft was still never shown to
+anyone.
+
 ### Retrieval: a real one, and how to know it is real
 
 Retrieval used to be a lie. `retrieve_kb()` looked up a hand-written

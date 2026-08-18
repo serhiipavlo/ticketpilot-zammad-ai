@@ -673,6 +673,8 @@ function livePanel(row) {
       <div class="k">Джерела</div><div>${(row.citations || []).map(c => `<a class="cite" href="#/kb/${c}">${c}</a>`).join(" ") || "—"}</div>
       <div class="k">Сутності</div><div>${(row.entities || []).map(e => `<span class="chip" data-tip="${esc(e.type)} · впевненість ${e.confidence}">${esc(e.text)}</span>`).join(" ") || "—"}</div>
       <div class="k">Модель</div><div class="mono">${esc(row.model_version)}</div>
+      ${row.arm ? `<div class="k">Арм (A/B)</div><div><span class="chip mono">${esc(row.arm)}</span>
+        <span class="hint">основний двигун для цього тікета</span></div>` : ""}
     </div>${shadowBlock(row)}`;
 
   if (row.action !== "draft") {
@@ -743,6 +745,9 @@ function renderLive(data) {
         ${s.shadow && s.shadow.tickets ? kpi("Згода з тіньовим двигуном",
               s.shadow.comparable ? pct(s.shadow.action_agree_rate, 0) : "—",
               `${s.shadow.comparable} з ${s.shadow.tickets} · ${esc(s.shadow.engine || "—")}`) : ""}
+        ${Object.entries(s.arms || {}).map(([arm, v]) => kpi(`A/B · арм ${esc(arm)}`,
+              v.n ? pct(v.mean_edit_ratio, 0) : "—",
+              `n=${v.n} · прийнято ${v.n ? pct(v.accept_rate, 0) : "—"}`)).join("")}
       </div>
 
       <div class="card" style="padding:0 4px">
@@ -754,7 +759,8 @@ function renderLive(data) {
           <tbody>
             ${data.rows.map(r => `
               <tr data-zid="${r.zammad_id}" class="${LIVE_OPEN === r.zammad_id ? "open" : ""}">
-                <td><div class="mono">#${esc(r.ticket_number)}</div><div class="dt">${fmtDT(r.created_at)}</div></td>
+                <td><div class="mono">#${esc(r.ticket_number)}</div><div class="dt">${fmtDT(r.created_at)}</div>
+                  ${r.arm ? `<span class="chip mono" style="margin-top:3px" data-tip="основний двигун для цього тікета (--engine ab)">${esc(r.arm)}</span>` : ""}</td>
                 <td>${esc(r.customer_name || r.customer_email || "—")}</td>
                 <td><div class="snippet">${esc(r.title || "—")}</div></td>
                 <td><span class="assist ${r.action === "draft" ? "accepted" : (r.action === "refuse" ? "refused" : "routed_human")}">${AI_ACTION[r.action] || r.action}</span></td>

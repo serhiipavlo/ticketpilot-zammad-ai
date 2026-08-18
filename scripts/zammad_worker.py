@@ -23,6 +23,23 @@ contract comment below.
 
   python scripts/zammad_worker.py --login admin@technova.test --password ... --pass both
   python scripts/zammad_worker.py --login ... --password ... --pass shadow --shadow-engine llm
+  python scripts/zammad_worker.py --login ... --password ... --pass all --engine ab
+
+ENGINE ALTERNATION (--engine ab)
+
+The shadow counterfactual above only tells the truth if the operator's sent text was,
+at least some of the time, actually the SHADOW engine's draft. With a fixed primary
+(--engine rules, say) the operator only ever sees and edits the rules engine's drafts,
+so "mean edit_ratio of what was actually shown" trivially favours rules — not because
+it drafts better, but because it is the only engine that was ever graded on live edits.
+The llm column in that comparison measures phrasing distance from a template nobody
+asked it to match, which is not a measurement of draft quality at all.
+
+--engine ab fixes this by alternating which engine is primary per ticket (assign_arm,
+below) and pointing --shadow-engine at the complement by default: every ticket still
+gets exactly one engine's draft posted to Zammad and one shadow draft recorded, but
+across the whole run each engine spends some tickets as the one the operator actually
+worked from. See scripts/eval_shadow.py's new A/B section for the report this unlocks.
 """
 
 import argparse
@@ -78,15 +95,63 @@ def use_engine(name, host=None, model=None):
     return MODEL_VERSION
 
 
-def resolve_shadow_engine(primary_name, shadow_arg):
-    """Picks the shadow engine name: the explicit --shadow-engine if given, else the
-    opposite of the primary. Raises SystemExit if the two would be identical --
-    comparing an engine with itself can only ever "agree" 100% of the time, which is
-    not a comparison, so this is refused rather than silently producing a useless
-    report. Split out from main() so the refusal can be unit-tested without a live
-    Zammad or Ollama (see tests/test_shadow.py).
+def assign_arm(zammad_id, engines):
+    """Which engine is primary for this ticket, under --engine ab.
+
+    Deterministic: zammad_id % len(engines). This matters because pass_triage is
+    idempotent and gets re-run constantly -- every manual pass, every --watch poll --
+    relying on the tp:triaged tag to skip work already done. A random or counter-based
+    choice would be free to hand the same ticket a different primary on a later run
+    (the counter resets, the RNG isn't seeded the same way twice), which would silently
+    corrupt the very A/B this feature exists to make honest: the report would end up
+    mixing "primary" drafts from two different engines for one ticket across runs. A
+    pure function of the ticket id has none of that risk, and it's trivially
+    inspectable -- anyone can recompute by hand which engine a given ticket got.
+
+    engines is an ordered list of engine names (e.g. ["rules", "llm"]); a single-engine
+    "pool" always returns that one engine, same as the fixed-engine mode would.
     """
+    return engines[zammad_id % len(engines)]
+
+
+def complement_arm(primary_arm, engines):
+    """The shadow engine under --shadow-engine complement: whichever pool engine was
+    NOT primary for this ticket.
+
+    With the default two-engine pool (rules, llm) that's unambiguous -- "the other
+    one". A pool with more than two engines has no single well-defined complement, so
+    this picks the next engine after the primary in pool order, wrapping around:
+    deterministic and cheap, even though the report this feature exists for (see
+    eval_shadow.py) is really built around a two-engine A/B.
+    """
+    i = engines.index(primary_arm)
+    return engines[(i + 1) % len(engines)]
+
+
+def resolve_shadow_engine(primary_name, shadow_arg):
+    """Picks the shadow engine name: the explicit --shadow-engine if given, else a
+    default that depends on the primary.
+
+    Under --engine ab there is no single "opposite" engine -- the primary itself
+    alternates per ticket -- so the honest default is "complement": shadow whichever
+    pool engine was NOT primary for that specific ticket (see complement_arm()). An
+    explicit --shadow-engine rules/llm is still honoured under ab if asked for (a fixed
+    shadow compared against an alternating primary is a legitimate, if different,
+    comparison); it's just not the default.
+
+    For a fixed primary (rules or llm), the default is the other engine, and
+    "complement" is refused: there is only one primary, so "not primary" already means
+    a single fixed engine, and asking for "complement" there suggests a mistaken belief
+    that the primary alternates. Comparing an engine with itself is also refused --
+    that can only ever "agree" 100%, which is not a comparison, so this raises rather
+    than silently producing a useless report. Split out from main() so both refusals
+    can be unit-tested without a live Zammad or Ollama (see tests/test_shadow.py).
+    """
+    if primary_name == "ab":
+        return shadow_arg or "complement"
     name = shadow_arg or ("llm" if primary_name == "rules" else "rules")
+    if name == "complement":
+        raise SystemExit("--shadow-engine complement потребує --engine ab.")
     if name == primary_name:
         raise SystemExit(
             "--shadow-engine збігається з --engine "
@@ -109,6 +174,17 @@ def append_jsonl(name, row):
     os.makedirs(LIVE_DIR, exist_ok=True)
     with open(os.path.join(LIVE_DIR, name), "a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+class TicketVanished(Exception):
+    """The ticket disappeared between listing it and working on it.
+
+    open_tickets() returns a snapshot; by the time a pass reaches ticket number 40 an
+    operator may have deleted, merged or moved number 12. That is ordinary helpdesk
+    behaviour, not an error condition -- but an unhandled 404 in the middle of a loop
+    takes down the whole pass, including the tickets it had not reached yet. Each pass
+    catches this per ticket and moves on.
+    """
 
 
 class Helpdesk:
@@ -208,47 +284,83 @@ def note_body(result):
             "Чернетка не генерується за політикою." + META_SEP + meta)
 
 
-def pass_triage(hd, data_dir, verbose=True):
+def _vanished(e):
+    """Api.call signals HTTP errors by raising SystemExit with the status in the
+    message (see zammad_seed.Api.call); demo_reset.py already reads it the same way.
+    A 404 mid-pass means that one ticket is gone -- anything else is a real failure
+    and must still stop the run rather than be swallowed as "vanished"."""
+    return "HTTP 404" in str(e)
+
+
+def pass_triage(hd, data_dir, verbose=True, engine_pool=None, primary_arm="rules"):
+    """engine_pool is None for a fixed engine (--engine rules|llm): every ticket uses
+    the module-level ENGINE global (set by use_engine()) and is labelled with
+    primary_arm, the engine's own name.
+
+    engine_pool is {name: (engine_callable, model_version)} for --engine ab:
+    assign_arm() picks per ticket which pool entry plays primary, so the "arm" field
+    written to drafts.jsonl actually varies row to row -- that variation is the whole
+    point (see the module docstring's ENGINE ALTERNATION section). The pool is built
+    once by main(), not per ticket, because constructing the LLM engine pings Ollama.
+    """
     customers, orders, kb = load_reference(data_dir)
+    engine_names = list(engine_pool) if engine_pool else None
     done = []
     for t in hd.open_tickets():
-        if TRIAGED_TAG in hd.tags(t["id"]):
-            continue
-        arts = hd.articles(t["id"])
-        text = first_customer_text(arts)
-        if not text:
-            continue
-        cust_rec = hd.customer(t["customer_id"])
-        cust = customers.get((cust_rec.get("email") or "").lower(), {})
-        if not cust:
-            cust = {"first_name": cust_rec.get("firstname") or "there",
-                    "segment": "regular"}
-        # measured by the worker, not by the engine: the rules engine reports no latency
-        # of its own, and a wall clock stopped in the same place for both is the only
-        # way the shadow report can put the two engines in one column
-        t0 = time.time()
-        r = ENGINE(text, cust, orders, kb, repeat=False)
-        elapsed_ms = int((time.time() - t0) * 1000)
+        try:
+            if TRIAGED_TAG in hd.tags(t["id"]):
+                continue
+            arts = hd.articles(t["id"])
+            text = first_customer_text(arts)
+            if not text:
+                continue
+            cust_rec = hd.customer(t["customer_id"])
+            cust = customers.get((cust_rec.get("email") or "").lower(), {})
+            if not cust:
+                cust = {"first_name": cust_rec.get("firstname") or "there",
+                        "segment": "regular"}
 
-        p = r["predicted"]
-        hd.set_routing(t["id"], p["route_group"], p["priority"])
-        for tag in [f"cat:{p['category']}", f"sub:{p['subcategory']}", TRIAGED_TAG]:
-            hd.add_tag(t["id"], tag)
-        subject, body = note_body(r)
-        hd.post_note(t["id"], subject, body)
+            if engine_pool:
+                arm = assign_arm(t["id"], engine_names)
+                engine_fn, _ = engine_pool[arm]
+            else:
+                arm = primary_arm
+                engine_fn = ENGINE
 
-        append_jsonl("drafts.jsonl", {
-            "ticket_number": t["number"], "zammad_id": t["id"], "created_at": now_iso(),
-            "title": t.get("title"), "customer_email": cust_rec.get("email"),
-            "customer_name": cust.get("name") or cust_rec.get("firstname"),
-            "refuse_reason_text": r["refuse_reason_text"], "latency_ms": elapsed_ms,
-            **{k: r[k] for k in ("model_version", "action", "refuse_reason",
-                                 "predicted", "entities", "text", "citations")},
-        })
-        done.append((t["number"], r["action"], p["category"], p["subcategory"]))
-        if verbose:
-            print(f"  #{t['number']}  {r['action']:<11} {p['category']}/{p['subcategory']}"
-                  f"  → {p['route_group']} {p['priority']}")
+            # measured by the worker, not by the engine: the rules engine reports no latency
+            # of its own, and a wall clock stopped in the same place for both is the only
+            # way the shadow report can put the two engines in one column
+            t0 = time.time()
+            r = engine_fn(text, cust, orders, kb, repeat=False)
+            elapsed_ms = int((time.time() - t0) * 1000)
+
+            p = r["predicted"]
+            hd.set_routing(t["id"], p["route_group"], p["priority"])
+            for tag in [f"cat:{p['category']}", f"sub:{p['subcategory']}", TRIAGED_TAG]:
+                hd.add_tag(t["id"], tag)
+            subject, body = note_body(r)
+            hd.post_note(t["id"], subject, body)
+
+            append_jsonl("drafts.jsonl", {
+                "ticket_number": t["number"], "zammad_id": t["id"], "created_at": now_iso(),
+                "title": t.get("title"), "customer_email": cust_rec.get("email"),
+                "customer_name": cust.get("name") or cust_rec.get("firstname"),
+                "refuse_reason_text": r["refuse_reason_text"], "latency_ms": elapsed_ms,
+                "arm": arm,
+                **{k: r[k] for k in ("model_version", "action", "refuse_reason",
+                                     "predicted", "entities", "text", "citations")},
+            })
+            done.append((t["number"], r["action"], p["category"], p["subcategory"]))
+            if verbose:
+                tag = f"[{arm}] " if engine_pool else ""
+                print(f"  {tag}#{t['number']}  {r['action']:<11} {p['category']}/{p['subcategory']}"
+                      f"  → {p['route_group']} {p['priority']}")
+        except SystemExit as e:
+            if not _vanished(e):
+                raise
+            if verbose:
+                print(f"  #{t['number']}  зник під час проходу — пропускаю")
+            continue
     return done
 
 
@@ -259,44 +371,51 @@ def pass_feedback(hd, verbose=True):
         seen = {r["zammad_id"] for r in load_jsonl(path)}
     out = []
     for t in hd.open_tickets():
-        if t["id"] in seen or TRIAGED_TAG not in hd.tags(t["id"]):
+        try:
+            if t["id"] in seen or TRIAGED_TAG not in hd.tags(t["id"]):
+                continue
+            arts = hd.articles(t["id"])
+            draft = next((a for a in arts
+                          if a.get("internal") and (a.get("subject") or "").startswith("AI draft")), None)
+            if not draft:
+                continue
+            sent = next((a for a in arts
+                         if a.get("type") == "email" and not a.get("internal")
+                         and a.get("sender") == "Agent" and a["id"] > draft["id"]), None)
+            if not sent:
+                continue
+            draft_text = to_text(draft.get("body"), draft.get("content_type")).split(META_SEP)[0].strip()
+            sent_text = to_text(sent.get("body"), sent.get("content_type"))
+            ratio = 1 - difflib.SequenceMatcher(None, norm_ws(draft_text),
+                                                norm_ws(sent_text)).ratio()
+            if ratio < 0.02:
+                action = "accepted"
+            elif ratio < 0.60:
+                action = "edited"
+            else:
+                action = "rejected"
+            row = {"zammad_id": t["id"], "ticket_number": t["number"], "action": action,
+                   "edit_ratio": round(ratio, 3), "accepted_by_rule": ratio < 0.20,
+                   "decided_at": sent.get("created_at"), "operator": sent.get("created_by_id"),
+                   "draft_text": draft_text, "sent_text": (sent.get("body") or "").strip(),
+                   "diff": "\n".join(difflib.unified_diff(
+                       draft_text.splitlines(), sent_text.splitlines(),
+                       fromfile="draft", tofile="sent", lineterm=""))}
+            append_jsonl("operator_actions.jsonl", row)
+            out.append(row)
+            if verbose:
+                print(f"  #{t['number']}  {action:<9} правок {ratio:.0%}"
+                      f"  {'(рахується прийнятою)' if row['accepted_by_rule'] else ''}")
+        except SystemExit as e:
+            if not _vanished(e):
+                raise
+            if verbose:
+                print(f"  #{t['number']}  зник під час проходу — пропускаю")
             continue
-        arts = hd.articles(t["id"])
-        draft = next((a for a in arts
-                      if a.get("internal") and (a.get("subject") or "").startswith("AI draft")), None)
-        if not draft:
-            continue
-        sent = next((a for a in arts
-                     if a.get("type") == "email" and not a.get("internal")
-                     and a.get("sender") == "Agent" and a["id"] > draft["id"]), None)
-        if not sent:
-            continue
-        draft_text = to_text(draft.get("body"), draft.get("content_type")).split(META_SEP)[0].strip()
-        sent_text = to_text(sent.get("body"), sent.get("content_type"))
-        ratio = 1 - difflib.SequenceMatcher(None, norm_ws(draft_text),
-                                            norm_ws(sent_text)).ratio()
-        if ratio < 0.02:
-            action = "accepted"
-        elif ratio < 0.60:
-            action = "edited"
-        else:
-            action = "rejected"
-        row = {"zammad_id": t["id"], "ticket_number": t["number"], "action": action,
-               "edit_ratio": round(ratio, 3), "accepted_by_rule": ratio < 0.20,
-               "decided_at": sent.get("created_at"), "operator": sent.get("created_by_id"),
-               "draft_text": draft_text, "sent_text": (sent.get("body") or "").strip(),
-               "diff": "\n".join(difflib.unified_diff(
-                   draft_text.splitlines(), sent_text.splitlines(),
-                   fromfile="draft", tofile="sent", lineterm=""))}
-        append_jsonl("operator_actions.jsonl", row)
-        out.append(row)
-        if verbose:
-            print(f"  #{t['number']}  {action:<9} правок {ratio:.0%}"
-                  f"  {'(рахується прийнятою)' if row['accepted_by_rule'] else ''}")
     return out
 
 
-def pass_shadow(hd, data_dir, shadow_engine, shadow_version, verbose=True):
+def pass_shadow(hd, data_dir, shadow_spec, verbose=True):
     """SHADOW MODE: re-triage already-triaged tickets with a second engine, for
     comparison only.
 
@@ -313,6 +432,17 @@ def pass_shadow(hd, data_dir, shadow_engine, shadow_version, verbose=True):
     verdict to exist first. Idempotency mirrors pass_feedback: skip (zammad_id, engine)
     pairs already written, keyed by engine so re-running with a different
     --shadow-engine later adds new rows instead of being silently skipped.
+
+    shadow_spec picks the shadow engine, per ticket:
+      {"mode": "fixed", "name": <engine name>, "engine": <callable>, "version": <str>}
+          every ticket gets the same shadow engine -- what --engine rules|llm uses.
+      {"mode": "complement", "pool": {name: (callable, version), ...}}
+          --engine ab: the shadow for a ticket is whichever pool engine was NOT primary
+          for that ticket (complement_arm()), so the shadow slot rotates too and every
+          ticket ends up with both engines' drafts even though only one was ever posted
+          to Zammad. A primary drafted before the `arm` field existed can't be
+          complemented (we don't know what it was primary against), so it's skipped --
+          same "nothing to compare against" treatment as a missing primary altogether.
     """
     customers, orders, kb = load_reference(data_dir)
 
@@ -329,65 +459,89 @@ def pass_shadow(hd, data_dir, shadow_engine, shadow_version, verbose=True):
 
     out = []
     for t in hd.open_tickets():
-        if TRIAGED_TAG not in hd.tags(t["id"]):
-            continue
-        if (t["id"], shadow_version) in seen:
-            continue
-        primary = drafts_by_id.get(t["id"])
-        if not primary:
-            # triaged before drafts.jsonl existed, or by a run that predates this
-            # feature — nothing to compare against, so nothing useful to record
-            continue
-        arts = hd.articles(t["id"])
-        text = first_customer_text(arts)
-        if not text:
-            continue
-        cust_rec = hd.customer(t["customer_id"])
-        cust = customers.get((cust_rec.get("email") or "").lower(), {})
-        if not cust:
-            cust = {"first_name": cust_rec.get("firstname") or "there",
-                    "segment": "regular"}
-
-        row = {"zammad_id": t["id"], "ticket_number": t["number"], "created_at": now_iso(),
-               "engine": shadow_version, "primary_engine": primary.get("model_version"),
-               "error": None}
         try:
-            t0 = time.time()
-            r = shadow_engine(text, cust, orders, kb, repeat=False)
-            # same wall clock as pass_triage, so the two columns are comparable
-            row["latency_ms"] = int((time.time() - t0) * 1000)
-            row.update({k: r[k] for k in ("action", "refuse_reason", "predicted",
-                                          "entities", "text", "citations")})
-        except Exception as e:
-            # a shadow failure is data (the shadow engine has a bug/timeout on this
-            # ticket), never a crash -- the operator path already finished long ago
-            row["error"] = f"{type(e).__name__}: {e}"[:300]
+            if TRIAGED_TAG not in hd.tags(t["id"]):
+                continue
+            primary = drafts_by_id.get(t["id"])
+            if not primary:
+                # triaged before drafts.jsonl existed, or by a run that predates this
+                # feature — nothing to compare against, so nothing useful to record
+                continue
+            primary_arm = primary.get("arm")
 
-        append_jsonl("shadow.jsonl", row)
-        out.append(row)
-        if verbose:
-            if row["error"]:
-                print(f"  #{t['number']}  ПОМИЛКА  {row['error']}")
+            if shadow_spec["mode"] == "complement":
+                pool = shadow_spec["pool"]
+                if not primary_arm or primary_arm not in pool:
+                    continue
+                shadow_arm = complement_arm(primary_arm, list(pool))
+                shadow_engine, shadow_version = pool[shadow_arm]
             else:
-                p = row["predicted"]
-                mark = "=" if p["category"] == primary["predicted"]["category"] else "≠"
-                print(f"  #{t['number']}  {row['action']:<11} {p['category']}/{p['subcategory']}"
-                      f"  {mark} основний: {primary['predicted']['category']}"
-                      f"/{primary['predicted']['subcategory']}")
+                shadow_arm, shadow_engine, shadow_version = (
+                    shadow_spec["name"], shadow_spec["engine"], shadow_spec["version"])
+
+            if (t["id"], shadow_version) in seen:
+                continue
+            arts = hd.articles(t["id"])
+            text = first_customer_text(arts)
+            if not text:
+                continue
+            cust_rec = hd.customer(t["customer_id"])
+            cust = customers.get((cust_rec.get("email") or "").lower(), {})
+            if not cust:
+                cust = {"first_name": cust_rec.get("firstname") or "there",
+                        "segment": "regular"}
+
+            row = {"zammad_id": t["id"], "ticket_number": t["number"], "created_at": now_iso(),
+                   "engine": shadow_version, "arm": shadow_arm,
+                   "primary_engine": primary.get("model_version"), "primary_arm": primary_arm,
+                   "error": None}
+            try:
+                t0 = time.time()
+                r = shadow_engine(text, cust, orders, kb, repeat=False)
+                # same wall clock as pass_triage, so the two columns are comparable
+                row["latency_ms"] = int((time.time() - t0) * 1000)
+                row.update({k: r[k] for k in ("action", "refuse_reason", "predicted",
+                                              "entities", "text", "citations")})
+            except Exception as e:
+                # a shadow failure is data (the shadow engine has a bug/timeout on this
+                # ticket), never a crash -- the operator path already finished long ago
+                row["error"] = f"{type(e).__name__}: {e}"[:300]
+
+            append_jsonl("shadow.jsonl", row)
+            out.append(row)
+            if verbose:
+                if row["error"]:
+                    print(f"  #{t['number']}  ПОМИЛКА  {row['error']}")
+                else:
+                    p = row["predicted"]
+                    mark = "=" if p["category"] == primary["predicted"]["category"] else "≠"
+                    print(f"  #{t['number']}  {row['action']:<11} {p['category']}/{p['subcategory']}"
+                          f"  {mark} основний: {primary['predicted']['category']}"
+                          f"/{primary['predicted']['subcategory']}")
+        except SystemExit as e:
+            if not _vanished(e):
+                raise
+            if verbose:
+                print(f"  #{t['number']}  зник під час проходу — пропускаю")
+            continue
     return out
 
 
-def run_once(hd, data_dir, phase, shadow=None, verbose=True):
+def run_once(hd, data_dir, phase, shadow=None, verbose=True, engine_pool=None,
+             primary_arm="rules"):
     """One sweep. Returns (triaged, feedback, shadowed) counts.
 
-    shadow, when given, is (engine_callable, version_string) for the shadow engine —
+    shadow, when given, is a shadow_spec dict for pass_shadow (see its docstring) —
     kept separate from the module-level ENGINE/MODEL_VERSION the primary passes use.
+    engine_pool/primary_arm are pass_triage's --engine ab plumbing, see its docstring.
     """
     triaged = feedback = shadowed = 0
     if phase in ("triage", "both", "all"):
         if verbose:
-            print(f"Тріаж ({MODEL_VERSION}):")
-        triaged = len(pass_triage(hd, data_dir, verbose=verbose))
+            label = f"A/B: {', '.join(engine_pool)}" if engine_pool else MODEL_VERSION
+            print(f"Тріаж ({label}):")
+        triaged = len(pass_triage(hd, data_dir, verbose=verbose, engine_pool=engine_pool,
+                                  primary_arm=primary_arm))
         if verbose:
             print(f"  оброблено: {triaged}")
     if phase in ("feedback", "both", "all"):
@@ -397,16 +551,17 @@ def run_once(hd, data_dir, phase, shadow=None, verbose=True):
         if verbose:
             print(f"  нових подій: {feedback}")
     if phase in ("shadow", "all") and shadow:
-        shadow_engine, shadow_version = shadow
         if verbose:
-            print(f"Тіньовий тріаж ({shadow_version}, мовчки, нічого не пише в Zammad):")
-        shadowed = len(pass_shadow(hd, data_dir, shadow_engine, shadow_version, verbose=verbose))
+            label = "complement (по черзі протилежний до основного)" \
+                if shadow["mode"] == "complement" else shadow["version"]
+            print(f"Тіньовий тріаж ({label}, мовчки, нічого не пише в Zammad):")
+        shadowed = len(pass_shadow(hd, data_dir, shadow, verbose=verbose))
         if verbose:
             print(f"  оброблено: {shadowed}")
     return triaged, feedback, shadowed
 
 
-def watch(hd, data_dir, phase, every, shadow=None):
+def watch(hd, data_dir, phase, every, shadow=None, engine_pool=None, primary_arm="rules"):
     """Poll forever so the operator can just work in the Zammad UI.
 
     All passes are idempotent (tag check / already-seen check), so re-running them
@@ -415,7 +570,8 @@ def watch(hd, data_dir, phase, every, shadow=None):
     print(f"Нагляд за {hd.api.base}: кожні {every} с, фази: {phase}. Ctrl+C — зупинити.\n")
     try:
         while True:
-            t, f, s = run_once(hd, data_dir, phase, shadow=shadow, verbose=False)
+            t, f, s = run_once(hd, data_dir, phase, shadow=shadow, verbose=False,
+                               engine_pool=engine_pool, primary_arm=primary_arm)
             if t or f or s:
                 stamp = now_iso()[11:19]
                 if t:
@@ -440,12 +596,20 @@ def main():
                     help="both = triage+feedback (default); all = triage+feedback+shadow. "
                          "shadow is opt-in, not folded into 'both', because it costs a "
                          "second engine's worth of model time")
-    ap.add_argument("--engine", default="rules", choices=["rules", "llm"],
-                    help="rules = triage.py (без моделі), llm = triage_llm.py (Ollama)")
-    ap.add_argument("--shadow-engine", dest="shadow_engine", choices=["rules", "llm"],
-                    default=None,
-                    help="двигун для --pass shadow/all. За замовчуванням — протилежний "
-                         "до --engine (порівнювати двигун сам із собою немає сенсу)")
+    ap.add_argument("--engine", default="rules", choices=["rules", "llm", "ab"],
+                    help="rules = triage.py (без моделі), llm = triage_llm.py (Ollama), "
+                         "ab = обидва по черзі за ticket_id (--ab-engines) -- справжній "
+                         "A/B, без якого тіньовий контрфакт нечесний (див. докстрінг "
+                         "модуля, ENGINE ALTERNATION)")
+    ap.add_argument("--ab-engines", dest="ab_engines", default="rules,llm",
+                    help="пул двигунів для --engine ab, через кому, у порядку "
+                         "призначення арм (assign_arm: zammad_id %% len(пул))")
+    ap.add_argument("--shadow-engine", dest="shadow_engine",
+                    choices=["rules", "llm", "complement"], default=None,
+                    help="двигун для --pass shadow/all. За замовчуванням -- протилежний "
+                         "до --engine (порівнювати двигун сам із собою немає сенсу); під "
+                         "--engine ab за замовчуванням complement (щоразу протилежний "
+                         "до того, хто був основним для цього конкретного тікета)")
     ap.add_argument("--model", help="назва моделі для --engine/--shadow-engine llm")
     ap.add_argument("--llm-host", dest="llm_host", help="адреса Ollama")
     ap.add_argument("--watch", action="store_true",
@@ -455,21 +619,46 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    version = use_engine(args.engine, args.llm_host, args.model)
-    print(f"Двигун: {version}\n")
+    engine_pool = None
+    if args.engine == "ab":
+        ab_names = [n.strip() for n in args.ab_engines.split(",") if n.strip()]
+        for n in ab_names:
+            if n not in ("rules", "llm"):
+                raise SystemExit(f"--ab-engines: невідомий двигун {n!r} (rules|llm)")
+        if len(set(ab_names)) < 2:
+            raise SystemExit("--ab-engines потребує щонайменше двох різних двигунів "
+                             "для A/B.")
+        # built once, up front: constructing the llm engine pings Ollama, and doing
+        # that per ticket would be both slow and pointless (see build_engine)
+        engine_pool = {name: build_engine(name, args.llm_host, args.model)
+                       for name in ab_names}
+        print("Пул A/B:")
+        for name, (_, ver) in engine_pool.items():
+            print(f"  {name}: {ver}")
+        print()
+    else:
+        version = use_engine(args.engine, args.llm_host, args.model)
+        print(f"Двигун: {version}\n")
 
     shadow = None
     if args.phase in ("shadow", "all"):
         shadow_name = resolve_shadow_engine(args.engine, args.shadow_engine)
-        shadow_fn, shadow_version = build_engine(shadow_name, args.llm_host, args.model)
-        print(f"Тіньовий двигун: {shadow_version}\n")
-        shadow = (shadow_fn, shadow_version)
+        if shadow_name == "complement":
+            shadow = {"mode": "complement", "pool": engine_pool}
+            print("Тіньовий двигун: complement (по черзі протилежний до основного)\n")
+        else:
+            shadow_fn, shadow_version = build_engine(shadow_name, args.llm_host, args.model)
+            print(f"Тіньовий двигун: {shadow_version}\n")
+            shadow = {"mode": "fixed", "name": shadow_name, "engine": shadow_fn,
+                     "version": shadow_version}
 
     hd = Helpdesk(Api(args.url, args.login, args.password))
     if args.watch:
-        watch(hd, args.data, args.phase, args.every, shadow=shadow)
+        watch(hd, args.data, args.phase, args.every, shadow=shadow,
+             engine_pool=engine_pool, primary_arm=args.engine)
     else:
-        run_once(hd, args.data, args.phase, shadow=shadow)
+        run_once(hd, args.data, args.phase, shadow=shadow, engine_pool=engine_pool,
+                primary_arm=args.engine)
 
 
 if __name__ == "__main__":

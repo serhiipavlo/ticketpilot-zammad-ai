@@ -4,7 +4,7 @@
 
 param([ValidateSet("", "panel", "all", "zammad", "e2e", "baseline", "regen", "report",
                    "stop", "check", "reset", "inbox", "watch", "llm", "llmeval",
-                   "shadow", "shadowreport")]
+                   "shadow", "shadowreport", "ab")]
       [string]$Action = "",
       [switch]$KeepOpen)
 
@@ -234,6 +234,20 @@ function Invoke-LlmTriage {
     } finally { Pop-Location }
 }
 
+function Invoke-Ab {
+    if (-not (Test-Creds)) { return }
+    if (-not (Test-Port 8080)) { Say "Zammad не запущено." "Yellow"; return }
+    Say "Тріаж у режимі A/B: двигуни чергуються за ticket_id (rules/llm по черзі —" "Cyan"
+    Say "перший тікет довший, LLM-двигун вантажиться у VRAM)..." "Cyan"
+    Push-Location $Root
+    try {
+        $env:PYTHONIOENCODING = "utf-8"
+        python scripts/zammad_worker.py --login $ZamLogin --password $ZamPass `
+            --engine ab --pass triage
+    } finally { Pop-Location }
+    Say "`n  Чернетки в Zammad, чергуючись за двигуном. Борд: $PanelUrl/#/live" "Green"
+}
+
 function Invoke-Shadow {
     if (-not (Test-Creds)) { return }
     if (-not (Test-Port 8080)) { Say "Zammad не запущено." "Yellow"; return }
@@ -291,6 +305,7 @@ function Show-Menu {
         Say "   W  Увімкнути нагляд (реагує на твої відповіді)"
         Say "  -- локальна LLM ------------------------------" "DarkGray"
         Say "   N  Тріаж локальною моделлю (Ollama)"
+        Say "   A  Тріаж у режимі A/B (двигуни чергуються)"
         Say "   L  Точність LLM-двигуна проти голд-міток"
         Say "   S  Тіньовий прогін (другий двигун мовчки)"
         Say "   T  Звіт: основний двигун проти тіньового"
@@ -310,6 +325,7 @@ function Show-Menu {
             "I" { Invoke-Inbox }
             "W" { Invoke-Watch }
             "N" { Invoke-LlmTriage }
+            "A" { Invoke-Ab }
             "L" { Invoke-LlmEval }
             "S" { Invoke-Shadow }
             "T" { Invoke-ShadowReport }
@@ -335,6 +351,7 @@ try {
         "inbox"  { Invoke-Inbox }
         "watch"  { Invoke-Watch }
         "llm"     { Invoke-LlmTriage }
+        "ab"      { Invoke-Ab }
         "llmeval" { Invoke-LlmEval }
         "shadow"       { Invoke-Shadow }
         "shadowreport" { Invoke-ShadowReport }

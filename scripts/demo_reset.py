@@ -21,7 +21,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from zammad_seed import Api                                          # noqa: E402
 
 LIVE_DIR = os.path.join(ROOT, "data", "live")
-LIVE_FILES = ("drafts.jsonl", "operator_actions.jsonl")
+# shadow.jsonl included so a reset also clears out any earlier engine-alternation A/B
+# data -- otherwise a fresh --engine ab run's shadow rows would sit next to stale ones
+# keyed by an engine version that no longer matches, and pass_shadow's idempotency
+# check would just skip them forever.
+LIVE_FILES = ("drafts.jsonl", "operator_actions.jsonl", "shadow.jsonl")
 MAILBOXES = {"вихідна пошта (до клієнтів)": 8025, "вхідна пошта (від клієнтів)": 8026}
 
 

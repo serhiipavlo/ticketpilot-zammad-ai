@@ -327,7 +327,11 @@ class Store:
                     None, norm_ws(to_text(s["text"])),
                     norm_ws(to_text(fb["sent_text"]))).ratio()
                 s = {**s, "edit_ratio": round(s_ratio, 3)}
-            rows.append({**d, "feedback": fb, "shadow": s})
+            # `arm` is the engine ALTERNATION label from --engine ab (zammad_worker.
+            # assign_arm) -- rows written by a fixed --engine run predate the field and
+            # simply have none, which the frontend chip renders as "—" rather than
+            # crashing on a missing key.
+            rows.append({**d, "arm": d.get("arm"), "feedback": fb, "shadow": s})
         rows.sort(key=lambda r: r.get("zammad_id", 0), reverse=True)
 
         drafted = [r for r in rows if r["action"] == "draft"]
@@ -359,6 +363,22 @@ class Store:
                 ties += 1
         counterfactual_n = wins_primary + wins_shadow + ties
 
+        # ---- per-arm aggregates: --engine ab's actual A/B (see eval_shadow.py's new
+        # "A/B" section for the full version with refusal rate/medians) -- n, mean
+        # edit_ratio and accepted rate for whichever engine was PRIMARY on each ticket.
+        # Rows from a fixed --engine run have no `arm` and are simply excluded, not
+        # bucketed under some fake "unknown" arm.
+        arm_names = sorted({r["arm"] for r in rows if r.get("arm")})
+        arms = {}
+        for arm in arm_names:
+            arm_answered = [r for r in answered if r["arm"] == arm]
+            arm_by_rule = sum(1 for r in arm_answered if r["feedback"]["accepted_by_rule"])
+            arms[arm] = {
+                "n": len(arm_answered),
+                "mean_edit_ratio": _mean([r["feedback"]["edit_ratio"] for r in arm_answered]),
+                "accept_rate": arm_by_rule / len(arm_answered) if arm_answered else 0.0,
+            }
+
         summary = {
             "tickets": len(rows),
             "drafted": len(drafted),
@@ -371,6 +391,7 @@ class Store:
             "accept_rate": len(by_rule) / len(answered) if answered else 0.0,
             "mean_edit_ratio": _mean([r["feedback"]["edit_ratio"] for r in answered]),
             "model_version": rows[0]["model_version"] if rows else None,
+            "arms": arms,
             "shadow": {
                 "engine": shadow[-1]["engine"] if shadow else None,
                 "tickets": len(shadow_by_ticket),

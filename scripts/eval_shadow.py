@@ -5,23 +5,35 @@ shadow pass runs the way it does): shadow mode by itself only produces data. Thi
 turns data/live/drafts.jsonl + data/live/shadow.jsonl + data/live/operator_actions.jsonl
 into an answer to "would the other engine have served operators better?"
 
-Three questions, in order of how much they can actually tell you:
+Four sections, in order of how much they can actually tell you:
 
-  1. Agreement — how often do the two engines land on the same category, subcategory,
+  1. THE A/B (build_ab_report) — the honest measurement, and the reason engine
+     alternation (--engine ab) exists at all. For each ticket with an operator action,
+     grades the draft that was actually PRIMARY for that ticket -- the one the operator
+     really worked from -- against what they sent, and groups by which engine that was.
+     Both engines end up with some tickets where their draft is the one being judged,
+     so "mean edit_ratio, grouped by engine" measures draft quality instead of measuring
+     distance-from-whichever-template-was-shown-every-time. Needs data collected with
+     --engine ab (every row must carry an `arm`); older data has no `arm` at all, and
+     this section says so and skips rather than printing an empty table.
+
+  2. Agreement — how often do the two engines land on the same category, subcategory,
      route_group, priority and action? Cheap to compute, always available, but doesn't
      say which engine is RIGHT — only that they see the ticket the same way or don't.
 
-  2. The counterfactual — for tickets an operator actually answered, we know what they
-     sent. Replaying the SAME edit_ratio the worker uses (zammad_worker.to_text +
-     norm_ws + difflib.SequenceMatcher, imported here rather than reimplemented, so this
-     number is defined identically everywhere) against both the primary draft and the
-     shadow draft tells you which one the operator would have had to edit less. This is
-     the only part of the report that says anything about quality rather than just
-     agreement — and it rests on however many tickets happen to have operator feedback,
-     which in a fresh sandbox is a handful. Small samples are reported as small samples,
-     not smoothed over.
+  3. THE COUNTERFACTUAL (build_report) — the ORIGINAL, CONFOUNDED comparison: for
+     tickets an operator actually answered, grades the SHADOW draft (never shown to
+     anyone) against what they sent, and compares that to the primary draft's own
+     edit_ratio. Under a fixed --engine this is the only quality signal available, but
+     it is confounded by construction -- the primary was graded on a draft the operator
+     actually worked from, the shadow was graded on phrasing distance from a template
+     nobody asked it to match. Under --engine ab the confound is reduced (the "primary"
+     role itself rotates across tickets) but not gone: a ticket's *shadow* draft, even
+     under ab, was still never the one the operator saw and edited. Section 1 above is
+     what actually answers "which engine drafts better" -- keep this section for
+     agreement/latency and as a sanity check, not as the headline number.
 
-  3. Latency/cost — mean/p95 per engine, where the engine reports it. The rules engine
+  4. Latency/cost — mean/p95 per engine, where the engine reports it. The rules engine
      never does (no model call); the LLM engine always does.
 
   python scripts/eval_shadow.py
@@ -92,6 +104,72 @@ def load_live(data_dir):
     shadow_by_id = {s["zammad_id"]: s for s in shadow}
     action_by_id = {a["zammad_id"]: a for a in actions}
     return primary_by_id, shadow_by_id, action_by_id
+
+
+AB_SAMPLE_MIN = 10
+
+
+def build_ab_report(data_dir):
+    """THE A/B: for every ticket with an operator action, grade the draft that was
+    actually PRIMARY for that ticket (drafts.jsonl's `arm`) against what the operator
+    sent, grouped by arm. This is what module docstring section 1 is about, and it is
+    the only section of this report that measures draft quality without the "the
+    operator only ever saw one engine's phrasing" confound -- see build_report's
+    counterfactual for that one.
+
+    Needs data collected with --engine ab: without at least one drafts.jsonl row
+    carrying `arm`, there is no A/B to report, and this returns None rather than a
+    report full of zeros -- print_report treats that as "go collect --engine ab data",
+    not as "the A/B came out empty".
+    """
+    primary_by_id, _, action_by_id = load_live(data_dir)
+
+    arms = sorted({d["arm"] for d in primary_by_id.values() if d.get("arm")})
+    if not arms:
+        return None
+
+    per_arm = {}
+    for arm in arms:
+        pool = [d for d in primary_by_id.values() if d.get("arm") == arm]
+        drafted = [d for d in pool if d["action"] == "draft"]
+
+        # edit_ratio is only defined where the operator actually acted on a draft --
+        # refusals/route_human have no text to grade, and undrafted tickets have no
+        # feedback to grade it against yet.
+        ratios = []
+        accepted = accepted_by_rule = 0
+        for d in drafted:
+            action = action_by_id.get(d["zammad_id"])
+            if not action or not d.get("text"):
+                continue
+            r = edit_ratio(d["text"], action.get("sent_text"))
+            ratios.append(r)
+            accepted += r < ACCEPTED_MAX
+            accepted_by_rule += r < ACCEPTED_BY_RULE_MAX
+
+        n = len(ratios)
+        per_arm[arm] = {
+            "pool_n": len(pool),               # every ticket this arm was primary for
+            "drafted_n": len(drafted),
+            "refused_n": len(pool) - len(drafted),
+            "refusal_rate": (len(pool) - len(drafted)) / len(pool) if pool else None,
+            "feedback_n": n,                    # of those, how many have edit_ratio
+            "mean_edit_ratio": mean(ratios),
+            "median_edit_ratio": statistics.median(ratios) if ratios else None,
+            "accepted": accepted,
+            "accepted_rate": accepted / n if n else None,
+            "accepted_by_rule": accepted_by_rule,
+            "accepted_by_rule_rate": accepted_by_rule / n if n else None,
+        }
+
+    total_pool = sum(v["pool_n"] for v in per_arm.values())
+    return {
+        "arms": arms,
+        "per_arm": per_arm,
+        "balance": {arm: (per_arm[arm]["pool_n"] / total_pool if total_pool else None)
+                   for arm in arms},
+        "total_feedback": sum(v["feedback_n"] for v in per_arm.values()),
+    }
 
 
 def compare_predictions(primary, shadow):
@@ -216,6 +294,7 @@ def build_report(data_dir):
         "disagreements_total": len(disagreements),
         "counterfactual": counterfactual,
         "latency": latency,
+        "ab": build_ab_report(data_dir),
     }
     return report
 
@@ -225,9 +304,57 @@ def field_row(row):
             f"{row['priority']} · {row['action']}")
 
 
+def print_ab_report(ab):
+    print("A/B: чернетки, які оператор справді бачив")
+    print("=" * 62)
+    if ab is None:
+        print("Жодного рядка з полем `arm` -- ці дані ще не зібрано під --engine ab.")
+        print("Запустіть: python scripts/zammad_worker.py --pass all --engine ab ...")
+        print()
+        return
+
+    print("Для кожного тікета з дією оператора беремо чернетку двигуна, який був")
+    print("ОСНОВНИМ саме для цього тікета (той текст, з яким оператор реально працював),")
+    print("і групуємо edit_ratio за арм.")
+    print()
+    print(f"тікетів з дією оператора, придатних для цієї оцінки: {ab['total_feedback']}")
+    print()
+    print("Баланс арм (нерівний розподіл -- це вже само по собі знахідка):")
+    for arm in ab["arms"]:
+        v = ab["per_arm"][arm]
+        print(f"  {arm:<8} {v['pool_n']:4d} тікетів  ({ab['balance'][arm]:.0%} усіх)")
+    print()
+
+    if ab["total_feedback"] < AB_SAMPLE_MIN:
+        print(f"  !! ЗАСТЕРЕЖЕННЯ: менш ніж {AB_SAMPLE_MIN} тікетів із фідбеком оператора")
+        print("     сумарно по обох армах. Наведені нижче середні НЕ Є висновком --")
+        print("     це замала вибірка, щоб стверджувати, який двигун кращий.")
+        print()
+
+    print(f"{'арм':<8} {'n':>4}  {'edit avg':>9} {'edit med':>9}  "
+          f"{'accepted':>9} {'by_rule':>8}  {'refusal':>8}")
+    for arm in ab["arms"]:
+        v = ab["per_arm"][arm]
+        edit_avg = f"{v['mean_edit_ratio']:.1%}" if v["mean_edit_ratio"] is not None else "—"
+        edit_med = f"{v['median_edit_ratio']:.1%}" if v["median_edit_ratio"] is not None else "—"
+        acc = f"{v['accepted_rate']:.0%}" if v["accepted_rate"] is not None else "—"
+        rule = f"{v['accepted_by_rule_rate']:.0%}" if v["accepted_by_rule_rate"] is not None else "—"
+        refuse = f"{v['refusal_rate']:.0%}" if v["refusal_rate"] is not None else "—"
+        print(f"{arm:<8} {v['feedback_n']:>4}  {edit_avg:>9} {edit_med:>9}  "
+              f"{acc:>9} {rule:>8}  {refuse:>8}")
+    print()
+    print("refusal -- частка тікетів цієї арми, де двигун ВЗАГАЛІ не дав чернетки")
+    print("(refuse/route_human). Двигун, що частіше відмовляється, виглядає краще за")
+    print("edit_ratio просто тому, що менше чернеток -- ця колонка існує, щоб це не")
+    print("ховалося за гарними цифрами вище.")
+    print()
+
+
 def print_report(r):
+    print_ab_report(r.get("ab"))
+
     cov = r["coverage"]
-    print("Тіньовий режим: основний двигун проти тіньового")
+    print("Тіньовий режим: основний двигун проти тіньового (застаріла, змішана оцінка)")
     print("=" * 62)
     print(f"Основний двигун:  {', '.join(cov['primary_engine']) or '—'}")
     print(f"Тіньовий двигун:  {', '.join(cov['shadow_engine']) or '—'}")
@@ -264,8 +391,12 @@ def print_report(r):
             print(f"    тіньовий: {field_row(d['shadow'])}")
     print()
 
-    print("КОНТРФАКТИЧНА ОЦІНКА (єдина частина звіту, що каже щось про ЯКІСТЬ, а не")
-    print("лише про згоду) — на тікетах, де відомо, що оператор фактично надіслав:")
+    print("КОНТРФАКТИЧНА ОЦІНКА (вторинна, ЗМІШАНА оцінка -- дивись A/B-секцію вище для")
+    print("чесного порівняння). Тут порівнюється основна чернетка з ТІНЬОВОЮ -- текстом,")
+    print("який оператор ніколи не бачив -- на тікетах, де відомо, що він фактично")
+    print("надіслав. Під --engine ab змішання менше (роль \"основного\" сама чергується")
+    print("по тікетах), але не зникає: тіньова чернетка й під ab лишається текстом, який")
+    print("ніхто не показував оператору й не редагував.")
     cf = r["counterfactual"]
     print(f"  тікетів з дією оператора:                 {cf['feedback_tickets']}")
     print(f"  з них: у основного була чернетка          {cf['primary_draft_available']}")
