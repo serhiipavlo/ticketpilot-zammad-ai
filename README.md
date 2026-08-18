@@ -303,6 +303,77 @@ bug in the implementation; it is a property of shadow comparison that exists in 
 production system that does it. The report prints an explicit warning below 10 tickets with
 feedback, but it cannot detect this confound on its own.
 
+### The RAG pipeline, and an ablation that argues against most of it
+
+The retrieval above is one stage: embed the ticket, rank by cosine, cut at a threshold.
+The full pipeline adds three optional stages around it, **all off by default**, each
+selectable via `TP_RAG_STAGES` or `--stages`:
+
+- **`rewrite`** — the LLM turns a rambling ticket (greeting, signature, order number,
+  frustration) into a short retrieval query.
+- **`hybrid`** — BM25 keyword scoring alongside the vector ranking, fused with Reciprocal
+  Rank Fusion (RRF needs no score normalisation, which is why it is the default fusion
+  choice), plus a category prior from the classifier.
+- **`rerank`** — the LLM scores the top 5 candidates against the ticket. This is the stage
+  that converts recall@3 into recall@1, which is what matters because generation grounds
+  on `citations[0]` only.
+
+```bash
+TP_RAG_STAGES=hybrid python scripts/triage.py --eval --data data --limit 60
+python scripts/eval_retrieval.py --ablate --limit 120
+```
+
+**The category prior is a soft boost, never a hard filter** ([category_boost](scripts/retriever.py:366)).
+Filtering candidates to the predicted category is tempting and wrong: it chains two
+independently-built components into a single failure path, so a misclassification would
+make the correct article unreachable and retrieval could no longer recover from it. A
+confidence-scaled boost lets a strong semantic match outrank a wrong prior.
+
+**The threshold decision is made once, before any stage runs** ([Pipeline](scripts/retriever.py:442)).
+`SCORE_THRESHOLD` was calibrated against raw cosine; RRF and rerank scores live on
+entirely different scales. Rather than calibrate a new cutoff per configuration, the
+"is anything relevant at all" question is answered from the raw cosine ranking, and the
+stages only reorder what already passed. Reordering cannot make relevant what was far from
+everything, so the two questions are genuinely separate — and the FR-6 refusal keeps
+working identically in every configuration.
+
+#### The ablation (112 gold-labelled tickets)
+
+| config | recall@1 | recall@3 | MRR | stale@1 | nothing | +latency |
+|---|---|---|---|---|---|---|
+| off | 58.9% | 92.0% | 0.746 | 4.2% | 13.3% | — |
+| hybrid | **97.3%** | 99.1% | **0.981** | 3.3% | 13.3% | ~0 |
+| rewrite | 58.0% | 88.4% | 0.736 | 4.2% | **46.7%** | +4.0 s |
+| rerank | 89–93% | 96.4% | 0.946 | **0.8%** | 13.3% | +3.9–5.1 s |
+| hybrid,rerank | 91.1% | 100% | 0.952 | 3.3% | 13.3% | +4.2–5.5 s |
+
+Read it carefully, because most of it is an argument for shipping less:
+
+**`hybrid` looks like a free 38-point win, and the number is inflated.** Its category prior
+comes from `triage.classify()` — the rules classifier, which scores 95% here *because its
+keywords were written against the templates this data is generated from*. The same
+contamination that inflates the rules baseline has leaked into retrieval through a new
+channel. BM25 also benefits from the KB and the tickets sharing a template vocabulary. The
+mechanism is sound; the number will not survive real traffic.
+
+**`rewrite` did not merely fail to help — it broke a component it never touched.** The
+"nothing above threshold" rate jumped from 13.3% to 46.7%: `bge-m3` cosine is sensitive to
+query length, the threshold was calibrated on full tickets, and a short rewritten query
+scores lower against 300-character articles. One in three tickets that used to get a draft
+now gets a refusal. Pipeline stages are not isolated.
+
+**Adding a stage can make things worse.** `hybrid` alone (97.3%) beats `hybrid,rerank`
+(91.1%) — the reranker sometimes demotes a correct top-1. Stages do not stack.
+
+**LLM stages carry ~3–4 points of measurement noise.** Two runs of `rerank` over the same
+112 tickets gave 89.3% and 92.9%, at temperature 0. Any "+2 points" claim from a single
+run is indistinguishable from nothing. Judging prompt changes needs repeated runs and an
+interval, which this harness does not yet produce.
+
+**Everything is off by default**, deliberately. A default tuned on synthetic data would
+later read as a verified decision. Turn stages on explicitly, and re-derive the ablation
+on your own traffic before trusting any row of that table.
+
 ### The anti-metric, measured on live data
 
 Brief section 1.4 names the most dangerous failure mode in the system, and it is not a
@@ -684,7 +755,8 @@ sandbox/       — Mailpit override for the upstream Zammad stack, plus a local 
 scripts/
   triage.py      — rules engine (FR-1..FR-6), the baseline to beat
   triage_llm.py  — same contract on a local LLM; model reads and writes, code decides
-  retriever.py / kb_index.py — embedding retrieval over the KB, local or Qdrant
+  retriever.py / kb_index.py — embedding retrieval, plus the optional RAG pipeline
+                     (rewrite / hybrid / rerank), all off unless TP_RAG_STAGES says so
   eval_retrieval.py — scores retrieval on its own: recall@k, MRR, stale-article rate
   eval_shadow.py — primary vs shadow engine: agreement and the operator counterfactual
   eval_antimetric.py — accepted drafts grounded on stale sources (brief 1.4)

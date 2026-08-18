@@ -23,7 +23,8 @@ from datagen import textbank as tb                                    # noqa: E4
 from datagen.catalog import (CHANNEL_TEXT, GROUPS, KB_COVERAGE,       # noqa: E402
                              PRODUCTS, SUBCAT_TO_CAT)
 from datagen.tickets import compute_priority                          # noqa: E402
-from retriever import RetrieverUnavailable, build_backend             # noqa: E402
+from retriever import (RetrieverUnavailable, build_backend,           # noqa: E402
+                       build_pipeline, parse_stages)
 
 MODEL_VERSION = "tp-baseline-v1"
 
@@ -35,6 +36,12 @@ MODEL_VERSION = "tp-baseline-v1"
 # reads data/reference/kb_index.json) or "qdrant" (Qdrant REST).
 RETRIEVER_MODE = os.environ.get("TP_RETRIEVER", "embedding")
 RETRIEVER_BACKEND = os.environ.get("TP_RETRIEVER_BACKEND", "local")
+
+# TP_RAG_STAGES selects which of the three optional RAG stages (rewrite/hybrid/rerank,
+# see retriever.py) wrap the embedding backend. Empty/unset -- the default -- means the
+# plain Retriever, i.e. today's exact behaviour; retrieve_kb() only ever constructs a
+# Pipeline when this is non-empty, so "off" is never "Pipeline with nothing enabled".
+RAG_STAGES = parse_stages()
 
 _retriever = None            # lazy singleton: one embedding backend per process, not
                              # rebuilt per ticket -- see _get_retriever()
@@ -221,7 +228,10 @@ def _retrieve_kb_oracle(subcat, text, kb):
 def _get_retriever(kb):
     global _retriever
     if _retriever is None:
-        _retriever = build_backend(RETRIEVER_BACKEND, kb=kb)
+        if RAG_STAGES:
+            _retriever = build_pipeline(RETRIEVER_BACKEND, RAG_STAGES, kb=kb)
+        else:
+            _retriever = build_backend(RETRIEVER_BACKEND, kb=kb)
     return _retriever
 
 

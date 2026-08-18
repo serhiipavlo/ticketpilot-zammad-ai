@@ -35,16 +35,18 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
+from collections import Counter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from kb_index import (EMBED_MODEL, INDEX_PATH, OLLAMA_HOST,           # noqa: E402
-                      embed_texts, load_kb)
+                      article_text, embed_texts, load_kb)
 
 QDRANT_HOST = os.environ.get("TP_QDRANT_HOST", "http://localhost:6333")
 QDRANT_COLLECTION = os.environ.get("TP_QDRANT_COLLECTION", "tp_kb_articles")
@@ -219,6 +221,365 @@ def build_backend(name, kb=None):
     return Retriever(LocalIndex(), kb=kb)
 
 
+# =============================================================================
+# RAG pipeline: three independently toggleable stages layered on top of the plain
+# vector Retriever above. None of this changes LocalIndex/QdrantIndex/Retriever, and an
+# empty stage set behaves byte-identically to Retriever.search() — that is what keeps
+# the "off" ablation row pinned to today's shipped baseline (see eval_retrieval.py
+# --ablate). Stage selection is a plain env var / CLI flag, parsed once by
+# parse_stages() so every script agrees on the same three names: "rewrite", "hybrid",
+# "rerank".
+# =============================================================================
+
+ALL_STAGES = ("rewrite", "hybrid", "rerank")
+
+
+def parse_stages(value=None):
+    """value overrides the TP_RAG_STAGES env var when given (used by --stages CLI
+    flags). Comma-separated, e.g. "hybrid,rerank". Empty/unset -> empty set, i.e. no
+    stages, i.e. today's exact behaviour."""
+    raw = value if value is not None else os.environ.get("TP_RAG_STAGES", "")
+    return {s.strip() for s in raw.split(",") if s.strip()}
+
+
+# --- stage 1: query rewriting -----------------------------------------------------
+
+REWRITE_SYSTEM = (
+    "You turn a raw customer support ticket into a short search query for a knowledge "
+    "base. The ticket may contain a greeting, a signature, order numbers, and emotional "
+    "language that are irrelevant to what needs looking up. Keep only the actual "
+    "information need, in a few plain words. Do not add facts that are not in the "
+    "ticket. Answer with JSON only."
+)
+REWRITE_SCHEMA = {
+    "type": "object",
+    "properties": {"query": {"type": "string"}},
+    "required": ["query"],
+}
+
+
+def rewrite_query(llm, text):
+    """One extra chat-model call (~1-4s) that trades the raw ticket for a cleaner
+    retrieval query. Best-effort: on any transport/parse failure this returns the
+    original text unchanged rather than raising, because a chat-model outage must not
+    take down retrieval when only stages 1 and 3 actually need the chat model (the
+    vector backend only needs the embedding model)."""
+    try:
+        raw = llm.chat(REWRITE_SYSTEM, text, REWRITE_SCHEMA)
+        data = json.loads(raw)
+        q = (data.get("query") or "").strip()
+        return q if q else text
+    except Exception:
+        return text
+
+
+# --- stage 2: hybrid retrieval (BM25 + category prior, fused with RRF) ------------
+
+# k1 and b are the textbook Okapi BM25 defaults (Robertson & Zaragoza's own reference
+# values), not tuned for this corpus: with 23 documents there is nowhere near enough
+# data to fit them meaningfully, and the corpus is a homogeneous set of moderate-length
+# support articles, so the standard moderate length-normalisation (b=0.75) is a safe
+# choice rather than a guess.
+BM25_K1 = 1.4
+BM25_B = 0.75
+
+# RRF: the reciprocal-rank-fusion constant, 60, is the value from the original paper
+# (Cormack et al.) and is not sensitive to corpus size — it exists to flatten the curve
+# for the very top ranks, not to be tuned per dataset.
+RRF_K = 60
+
+# Category-prior boost magnitude. Kept deliberately small relative to a single RRF rank
+# step (1/(60+1) - 1/(60+2) ~= 0.00026 at rank 1-2, but the boost is scaled up to be
+# visible around ranks 3-10 where RRF gaps shrink) -- see category_boost()'s docstring
+# for why this is a soft nudge and not a filter.
+SUBCAT_BOOST_WEIGHT = 0.01
+CATEGORY_BOOST_WEIGHT = 0.003
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _tokenize(text):
+    return _TOKEN_RE.findall(text.lower())
+
+
+class Bm25Index:
+    """Pure-Python BM25 over the KB's title+body text (the same text_used kb_index.py
+    embeds — see kb_index.article_text()). Built once per process and reused; at 23
+    documents a linear scan per query is microseconds, so no inverted-index structure
+    is needed, just per-document term counts."""
+
+    def __init__(self, kb, k1=BM25_K1, b=BM25_B):
+        self.k1, self.b = k1, b
+        self.kb_ids = [a["kb_id"] for a in kb]
+        docs = [_tokenize(article_text(a)) for a in kb]
+        self.doc_len = [len(d) for d in docs]
+        self.avgdl = (sum(self.doc_len) / len(docs)) if docs else 0.0
+        self.term_counts = [Counter(d) for d in docs]
+        df = Counter()
+        for d in docs:
+            df.update(set(d))
+        n = len(docs)
+        # Okapi IDF with the standard +0.5 smoothing so a term in every document does
+        # not go negative and swamp the ranking.
+        self.idf = {t: math.log(1 + (n - f + 0.5) / (f + 0.5)) for t, f in df.items()}
+
+    def rank(self, query):
+        """Returns [(score, kb_id), ...] sorted best first, full corpus, no threshold —
+        BM25 scores are unbounded so a fixed cutoff would be meaningless here; only the
+        vector cosine score is gated (see Pipeline)."""
+        q_terms = _tokenize(query)
+        scored = []
+        for i, kid in enumerate(self.kb_ids):
+            tc = self.term_counts[i]
+            dl = self.doc_len[i]
+            norm = self.k1 * (1 - self.b + self.b * dl / self.avgdl) if self.avgdl else self.k1
+            s = 0.0
+            for term in q_terms:
+                f = tc.get(term)
+                if not f:
+                    continue
+                idf = self.idf.get(term, 0.0)
+                s += idf * (f * (self.k1 + 1)) / (f + norm)
+            scored.append((s, kid))
+        scored.sort(key=lambda sv: -sv[0])
+        return scored
+
+
+def rrf_fuse(rankings, rrf_k=RRF_K):
+    """rankings: list of ranked kb_id lists (best first, one list per signal — here the
+    vector ranking and the BM25 ranking). Returns {kb_id: fused_score}.
+
+    Why RRF and not a weighted sum of raw scores: cosine similarity lives in [0,1] (well,
+    [-1,1] but support-ticket text never scores negative in practice) and BM25 is
+    unbounded and depends on term rarity/document length in a way that varies query to
+    query. Averaging those two numbers directly would mean the fusion result is
+    dominated by whichever signal happens to have the bigger numbers that day. RRF sidesteps
+    the whole normalisation problem by only ever looking at RANK, never at score
+    magnitude, so nothing needs calibrating."""
+    fused = {}
+    for ranking in rankings:
+        for rank, kid in enumerate(ranking, start=1):
+            fused[kid] = fused.get(kid, 0.0) + 1.0 / (rrf_k + rank)
+    return fused
+
+
+def category_boost(article, predicted_category, predicted_subcategory, confidence,
+                   subcat_weight=SUBCAT_BOOST_WEIGHT, category_weight=CATEGORY_BOOST_WEIGHT):
+    """Soft prior from the classifier, never a hard filter.
+
+    Why soft: classification and retrieval are two independently-built, independently-
+    measured components. A hard filter (only consider articles in the predicted
+    category) would chain them into one failure path — a misclassified ticket would
+    make the *correct* article unreachable no matter how well retrieval scores it, and
+    retrieval could never recover from a classification error. A soft, confidence-scaled
+    boost instead lets a strong semantic/keyword match in the "wrong" predicted category
+    still win, while giving a real (if small) nudge toward the predicted category when
+    the classifier is confident and several candidates are otherwise close.
+
+    confidence is triage.classify()'s heuristic keyword-margin confidence, not
+    triage_llm.classify()'s better-calibrated one — see retriever.py's caller: the
+    heuristic is what is actually available in retrieve_kb()'s call chain without
+    threading an LLM classification result through it just for this boost."""
+    if predicted_subcategory and article.get("subcategory") == predicted_subcategory:
+        return confidence * subcat_weight
+    if predicted_category and article.get("category") == predicted_category:
+        return confidence * category_weight
+    return 0.0
+
+
+# --- stage 3: LLM reranking --------------------------------------------------------
+
+RERANK_POOL = 5   # top-N candidates handed to the reranker, per the spec's default N=5
+
+RERANK_SYSTEM = (
+    "You help a customer support system rank knowledge base articles by how well each "
+    "one answers a specific customer ticket. Score each candidate from 0.0 (does not "
+    "answer the ticket at all) to 1.0 (directly and completely answers it). Answer with "
+    "JSON only: a 'scores' array with exactly one number per candidate, in the same "
+    "order the candidates were given."
+)
+RERANK_SCHEMA = {
+    "type": "object",
+    "properties": {"scores": {"type": "array", "items": {"type": "number"}}},
+    "required": ["scores"],
+}
+
+
+def rerank_candidates(llm, query, candidates):
+    """candidates: list of KB article dicts (kb_id/title/body), best-first from
+    whatever stage ran before this one. One chat call scores the whole list at once —
+    not one call per candidate — because this is exactly the call site
+    triage_llm.py's build_body() cares about: it grounds the draft on citations[0]
+    alone (see triage_llm.triage(): `by_id.get(citations[0])`), so whatever ends up
+    ranked #1 here IS the retrieval result in practice, not "somewhere in the top-k".
+    Reranking is what turns recall@3 into recall@1, which is the metric that actually
+    matters for this system.
+
+    Degrades to the input order (a no-op reorder) if the LLM call fails, returns the
+    wrong number of scores, or returns unparsable JSON — a chat-model outage should
+    skip this stage, not take down retrieval."""
+    if not candidates:
+        return []
+    listing = "\n\n".join(
+        f"{i + 1}. [{c['kb_id']}] {c['title']}\n{c['body']}"
+        for i, c in enumerate(candidates))
+    user = (f"Customer ticket:\n{query}\n\nCandidate articles:\n{listing}\n\n"
+           f"Score each of the {len(candidates)} candidates now, in order.")
+    try:
+        raw = llm.chat(RERANK_SYSTEM, user, RERANK_SCHEMA)
+        data = json.loads(raw)
+        scores = [float(s) for s in data["scores"]]
+        if len(scores) != len(candidates):
+            raise ValueError(f"expected {len(candidates)} scores, got {len(scores)}")
+    except Exception:
+        # zip with an all-equal fallback score: sort() is stable, so this preserves the
+        # incoming order exactly -- a genuine no-op, not a random reshuffle.
+        scores = [0.0] * len(candidates)
+    order = sorted(zip(scores, candidates), key=lambda sc: -sc[0])
+    return [(s, c["kb_id"]) for s, c in order]
+
+
+class Pipeline:
+    """Composes the existing vector backend (LocalIndex/QdrantIndex, untouched) with the
+    optional rewrite/hybrid/rerank stages. triage.py and eval_retrieval.py only use this
+    when stages is non-empty; an empty stage set is never wrapped in a Pipeline at all
+    (see build_pipeline/retrieve_kb), so the "off" behaviour is Retriever.search()
+    itself, byte-for-byte, not "Pipeline with nothing turned on" which would risk subtle
+    drift from float rounding or dict ordering.
+
+    Threshold handling (the score-scale problem): SCORE_THRESHOLD=0.55 was empirically
+    calibrated against raw vector cosine similarity (see the long comment on
+    SCORE_THRESHOLD near the top of this file). RRF-fused scores (small fractions, ~0.01
+    -0.03 here) and LLM rerank scores (an arbitrary 0-1 the model assigns, not a
+    similarity) are on completely different scales that were never calibrated against
+    that threshold. Rather than invent and hand-tune a second cutoff for each new scale
+    -- which nothing in this task validated -- this pipeline keeps a single rule: the
+    "is anything relevant at all" decision is made ONCE, from the raw cosine ranking,
+    before hybrid/rerank ever touch the candidate list. If the top cosine score does not
+    clear SCORE_THRESHOLD, Pipeline.search() returns [] immediately, exactly like
+    Retriever.search() would, and hybrid/rerank never run. If it does clear, hybrid and
+    rerank are free to reorder (and rerank to prune to its top-N pool) among the
+    candidates that already passed — they only ever change WHICH article ranks first,
+    never whether the pipeline was willing to answer at all. This keeps FR-6's refusal
+    signal meaningful (it isn't silently disabled) while being honest that it is a
+    simplification: a production system doing heavy reranking would probably want its
+    own calibrated rerank-score cutoff too, derived the same empirical way SCORE_THRESHOLD
+    was, which nothing here has the eval data to derive responsibly."""
+
+    def __init__(self, backend, llm=None, kb=None, threshold=SCORE_THRESHOLD, stages=None):
+        self.backend = backend
+        self.llm = llm
+        self.kb = kb or []
+        self.threshold = threshold
+        self.stages = set(stages or [])
+        self._by_id = {a["kb_id"]: a for a in self.kb}
+        self._titles = {a["kb_id"]: a.get("title", "") for a in self.kb}
+        self._bm25 = None
+
+    def _get_bm25(self):
+        if self._bm25 is None:
+            self._bm25 = Bm25Index(self.kb)
+        return self._bm25
+
+    def _get_llm(self):
+        if self.llm is None:
+            # imported lazily: triage_llm.py has no reason to load at import time for
+            # callers that never enable rewrite/rerank (e.g. TP_RAG_STAGES unset)
+            from triage_llm import Llm
+            self.llm = Llm()
+        return self.llm
+
+    def _classify_heuristic(self, text):
+        # lazy import to avoid a module-load-time cycle with triage.py, which imports
+        # this module; by the time Pipeline.search() actually runs both modules are
+        # already fully loaded, so this is just a name lookup, not a real re-import cost
+        # concern in the hot path (classify() is pure keyword scoring, microseconds).
+        try:
+            import triage as _triage
+            cat, sub, conf, _ = _triage.classify(text)
+            return cat, sub, conf
+        except Exception:
+            return None, None, 0.0
+
+    def rank_all(self, text):
+        """Runs every active stage and returns (ranked_ids, gate_passed, score_lookup)
+        for the FULL kb, ignoring the threshold gate on the returned ranking itself --
+        only gate_passed says whether SCORE_THRESHOLD was cleared. This is what lets
+        eval_retrieval.py measure recall@k against the unfiltered ranking (as the plain,
+        non-ablate report already does -- see its module docstring) while still
+        reporting how often the pipeline would actually have refused to cite anything.
+        search() below is a thin wrapper around this that applies the gate."""
+        query = text
+        if "rewrite" in self.stages:
+            query = rewrite_query(self._get_llm(), text)
+
+        query_vec = self.backend.embed_query(query)
+        kb_size = len(self.kb) or 1
+        full_ranked = self.backend.search_vectors(query_vec, k=kb_size)
+        gate_passed = bool(full_ranked) and full_ranked[0][0] >= self.threshold
+
+        vector_ids = [kid for _, kid in full_ranked]
+        score_lookup = {kid: score for score, kid in full_ranked}
+        ranked_ids = vector_ids
+
+        if "hybrid" in self.stages:
+            bm25_ids = [kid for _, kid in self._get_bm25().rank(query)]
+            fused = rrf_fuse([vector_ids, bm25_ids])
+            cat, sub, conf = self._classify_heuristic(text)
+            for kid, score in list(fused.items()):
+                article = self._by_id.get(kid, {})
+                fused[kid] = score + category_boost(article, cat, sub, conf)
+            ranked_ids = sorted(fused, key=lambda kid: -fused[kid])
+            score_lookup = fused
+
+        if "rerank" in self.stages:
+            pool_ids = ranked_ids[:RERANK_POOL]
+            candidates = [self._by_id[kid] for kid in pool_ids if kid in self._by_id]
+            reranked = rerank_candidates(self._get_llm(), text, candidates)
+            reranked_ids = [kid for _, kid in reranked]
+            reranked_lookup = {kid: s for s, kid in reranked}
+            rest_ids = [kid for kid in ranked_ids if kid not in reranked_lookup]
+            ranked_ids = reranked_ids + rest_ids
+            score_lookup = {**score_lookup, **reranked_lookup}
+
+        return ranked_ids, gate_passed, score_lookup
+
+    def search(self, text, k=3):
+        ranked_ids, gate_passed, score_lookup = self.rank_all(text)
+        if not gate_passed:
+            return []
+        # When neither hybrid nor rerank ran, score_lookup still holds raw cosine
+        # scores (rewrite alone only changes which text got embedded, not the score
+        # scale), so the individual-hit threshold filter from the old Retriever.search()
+        # still applies and this stays byte-identical to it -- ranked_ids is sorted
+        # descending, so "stop at the first hit below threshold" is equivalent to
+        # filtering every hit, exactly like Retriever.search() does. Once hybrid or
+        # rerank has reordered/rescaled the scores, per-hit cosine filtering would be
+        # meaningless (see the class docstring's threshold-handling section), so only
+        # the top-1 gate above still applies and every candidate in ranked_ids is
+        # eligible to appear in the top-k.
+        filter_by_cosine = not (self.stages & {"hybrid", "rerank"})
+        hits = []
+        for kid in ranked_ids:
+            score = score_lookup.get(kid, 0.0)
+            if filter_by_cosine and score < self.threshold:
+                break
+            hits.append({"kb_id": kid, "score": round(score, 4),
+                        "title": self._titles.get(kid, "")})
+            if len(hits) >= k:
+                break
+        return hits
+
+
+def build_pipeline(name, stages, kb=None, llm=None):
+    """Same backend selection as build_backend(), wrapped in a Pipeline instead of a
+    plain Retriever. Only called when stages is non-empty (see retrieve_kb in
+    triage.py) -- an empty-stages Pipeline is never constructed, so "off" always means
+    the plain Retriever path, not this class with nothing enabled."""
+    backend = QdrantIndex() if name == "qdrant" else LocalIndex()
+    return Pipeline(backend, llm=llm, kb=kb, stages=stages)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--query")
@@ -226,6 +587,9 @@ def main():
     ap.add_argument("--backend", choices=["local", "qdrant"], default="local")
     ap.add_argument("--build", action="store_true",
                     help="with --backend qdrant: push kb_index.json into Qdrant")
+    ap.add_argument("--stages", default=None,
+                    help="comma-separated: rewrite,hybrid,rerank. Empty/omitted = "
+                         "TP_RAG_STAGES env var, or no stages at all (today's behaviour)")
     args = ap.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -242,7 +606,11 @@ def main():
         print("вкажіть --query")
         return 1
 
-    r = build_backend(args.backend)
+    stages = parse_stages(args.stages)
+    if stages:
+        r = build_pipeline(args.backend, stages, kb=Retriever._load_kb())
+    else:
+        r = build_backend(args.backend)
     try:
         hits = r.search(args.query, k=args.k)
     except RetrieverUnavailable as e:

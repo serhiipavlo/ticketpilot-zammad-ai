@@ -284,6 +284,33 @@ def note_body(result):
             "Чернетка не генерується за політикою." + META_SEP + meta)
 
 
+MAX_BACKOFF = 120
+
+
+def _transient(e):
+    """Is this failure worth retrying, or is it a reason to stop?
+
+    Retry: the helpdesk is momentarily unreachable -- a 5xx from nginx while rails is
+    busy or restarting, a refused connection, a timeout. Those resolve on their own and
+    a watcher must survive them.
+
+    Do NOT retry: 401/403 (wrong credentials) or a bug in our own code. Retrying those
+    forever produces a process that looks alive, logs the same line every two minutes,
+    and never does any work -- strictly worse than exiting, because nobody investigates
+    a running service.
+    """
+    if isinstance(e, OSError):                     # URLError, timeouts, refused sockets
+        return True
+    msg = str(e)
+    return any(f"HTTP {code}" in msg for code in (500, 502, 503, 504, 408, 429))
+
+
+def _brief(e):
+    """One-line form of an error for a log that scrolls: helpdesk HTML error pages are
+    hundreds of characters and drown the surrounding lines."""
+    return str(e).split("\n")[0][:80]
+
+
 def _vanished(e):
     """Api.call signals HTTP errors by raising SystemExit with the status in the
     message (see zammad_seed.Api.call); demo_reset.py already reads it the same way.
@@ -576,10 +603,26 @@ def watch(hd, data_dir, phase, every, shadow=None, engine_pool=None, primary_arm
     miss.
     """
     print(f"Нагляд за {hd.api.base}: кожні {every} с, фази: {phase}. Ctrl+C — зупинити.\n", flush=True)
+    backoff = every
     try:
         while True:
-            t, f, s = run_once(hd, data_dir, phase, shadow=shadow, verbose=False,
-                               engine_pool=engine_pool, primary_arm=primary_arm)
+            try:
+                t, f, s = run_once(hd, data_dir, phase, shadow=shadow, verbose=False,
+                                   engine_pool=engine_pool, primary_arm=primary_arm)
+            except (SystemExit, OSError) as e:
+                if not _transient(e):
+                    raise
+                # The helpdesk went away for a moment -- a 502 while nginx waits on a
+                # busy rails, a restart, a network blip. A watcher is meant to outlive
+                # those: dying on the first one turns a 20-second outage into a silently
+                # stopped pipeline that nobody notices until the data is missing. Back
+                # off so a struggling server is not hammered, and keep going.
+                print(f"  [{now_iso()[11:19]}] хелпдеск недоступний ({_brief(e)}) — "
+                      f"повтор через {backoff} с", flush=True)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, MAX_BACKOFF)
+                continue
+            backoff = every                       # recovered: back to normal cadence
             if t or f or s:
                 stamp = now_iso()[11:19]
                 if t:
